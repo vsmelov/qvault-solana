@@ -1,0 +1,55 @@
+//! Program errors (Anchor custom error codes start at 6000).
+
+use anchor_lang::prelude::*;
+
+#[error_code]
+pub enum QVaultError {
+    /// The algorithm id is not supported by this build (only 0x0201).
+    #[msg("unsupported algorithm id")]
+    UnsupportedAlgorithm,
+    /// `Clock::unix_timestamp > deadline` (SPEC §2, execute step 1).
+    #[msg("authorization expired")]
+    Expired,
+    /// The SLH-DSA signature in the buffer does not verify over the digest.
+    #[msg("bad SLH-DSA signature")]
+    BadSignature,
+    /// The buffer does not yet hold all 7,856 signature bytes.
+    #[msg("signature buffer incomplete")]
+    BufferIncomplete,
+    /// `offset + chunk.len()` would exceed the signature length.
+    #[msg("write past the end of the signature buffer")]
+    BufferOverflow,
+    /// `offset > len`: writes must be contiguous so that `len` means "complete prefix".
+    #[msg("non-contiguous buffer write")]
+    BufferGap,
+    /// The signer is not the buffer's `writer`.
+    #[msg("only the buffer writer may do this")]
+    WrongWriter,
+    /// The buffer is not the `["qvault-sig", state, writer]` PDA of this vault.
+    #[msg("signature buffer does not belong to this vault")]
+    BufferVaultMismatch,
+    /// Fewer remaining accounts than the signed instructions need.
+    #[msg("missing CPI accounts")]
+    MissingAccounts,
+    /// More remaining accounts than the signed instructions use.
+    #[msg("unexpected extra CPI accounts")]
+    ExtraAccounts,
+    /// A remaining account is not the program the signed instruction targets.
+    #[msg("CPI program account does not match the signed program id")]
+    ProgramMismatch,
+    /// A remaining account's pubkey differs from the signed meta at that position.
+    #[msg("CPI account does not match the signed account meta")]
+    AccountMismatch,
+    /// A remaining account's signer/writable flags differ from the signed meta.
+    #[msg("CPI account flags do not match the signed account meta")]
+    AccountFlagsMismatch,
+    /// A signed instruction targets the qvault program itself.
+    #[msg("CPI into the qvault program is forbidden")]
+    SelfCpiForbidden,
+    /// The nonce would overflow `u64`.
+    #[msg("nonce overflow")]
+    NonceOverflow,
+    /// The state account has an unknown layout version.
+    #[msg("unsupported state version")]
+    UnsupportedVersion,
+}

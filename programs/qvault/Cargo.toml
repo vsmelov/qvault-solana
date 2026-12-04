@@ -1,0 +1,39 @@
+[package]
+name = "qvault"
+version = "0.1.0"
+description = "QVault: a Solana vault authorized by SLH-DSA-SHA2-128s (FIPS 205) signatures (prototype, not audited)"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "qvault"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+# Development only (SPEC §2): replace SLH-DSA verification by a cheap keyed
+# hash check, so the program can be exercised before the real verifier exists.
+# NEVER deploy a build with this feature. See src/verify.rs.
+mock-verify = []
+
+[dependencies]
+anchor-lang = "=1.2.2"
+# `min_const_generics` gives `Pod` for `[u8; 7856]` (the signature buffer).
+bytemuck = { version = "1.24", features = ["derive", "min_const_generics"] }
+# sol_sha256 syscall on-chain; the `sha2` feature is the host fallback.
+solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
+# `sol_log_compute_units_` syscall, used to log the verifier's CU cost.
+solana-define-syscall = "4"
+# Stream 4's FIPS 205 verifier (SPEC §1).
+slhdsa-verify = { path = "../../crates/slhdsa-verify" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

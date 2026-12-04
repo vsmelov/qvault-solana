@@ -1,0 +1,41 @@
+# QVault Solana workspace (SPEC-qvault-solana-v1 §2, §5: owned by stream 5).
+#
+# - programs/qvault : the on-chain program (Anchor).
+# - tests           : host-side LiteSVM integration tests (`cargo test -p qvault-tests`).
+#
+# crates/slhdsa-verify (stream 4) is NOT a member: it has its own [workspace]
+# table and is consumed by the program as a path dependency. Excluding it stops
+# Cargo from auto-adding it as a member (path deps inside the workspace dir
+# would otherwise become members and clash with its own workspace root).
+# scripts/demo-mainnet is a standalone client crate (own workspace and lock),
+# so its RPC dependencies never enter this Cargo.lock.
+[workspace]
+resolver = "2"
+members = ["programs/qvault", "tests"]
+exclude = ["crates/slhdsa-verify", "scripts/demo-mainnet"]
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+
+[profile.release.build-override]
+opt-level = 3
+incremental = false
+codegen-units = 1
+
+# The LiteSVM tests sign with RustCrypto slh-dsa; unoptimised signing is slow.
+[profile.test]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Verifiable build (solana-verify): pins the Docker image
+# solanafoundation/solana-verifiable-build for Agave 4.3.0
+# (sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd):
+# cargo-build-sbf 4.3.0, platform-tools v1.57, SBF rustc 1.95.0, the newest
+# image available. Local development used Agave 4.4.2 with the same
+# platform-tools. See docs/RUNBOOK-mainnet.md.
+[workspace.metadata.cli]
+solana = "4.3.0"

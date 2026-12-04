@@ -1,0 +1,36 @@
+[package]
+name = "qvault-demo-mainnet"
+version = "0.1.0"
+description = "Mainnet demo client for the qvault program (docs/RUNBOOK-mainnet.md). Refuses to run unless the program is verified."
+edition = "2021"
+publish = false
+
+# Standalone on purpose: it is not a member of the program workspace, so its
+# RPC-client dependencies never enter the program's Cargo.lock or the
+# verifiable build.
+[workspace]
+
+[[bin]]
+name = "demo_mainnet"
+path = "src/main.rs"
+
+[dependencies]
+solana-rpc-client = "=4.4.2"
+solana-rpc-client-api = "=4.4.2"
+solana-transaction-status-client-types = "=4.4.2"
+solana-commitment-config = "3.1"
+solana-keypair = "4"
+solana-signer = "4"
+solana-signature = "3.5"
+solana-transaction = "5"
+solana-message = "5"
+solana-instruction = "4"
+solana-pubkey = "4.3"
+borsh = { version = "1.5", features = ["derive"] }
+sha2 = "0.10.9"
+hmac = "0.12"
+# RustCrypto SLH-DSA: FIPS 205 signing (Algorithm 22) and an independent re-verification.
+slh-dsa = "=0.2.0"
+
+[profile.release]
+opt-level = 3

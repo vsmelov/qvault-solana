@@ -1,0 +1,25 @@
+# QVault Solana (SPEC-qvault-solana-v1 §2).
+# Mainnet deployment follows docs/RUNBOOK-mainnet.md (verifiable build with
+# solana-verify, not `anchor deploy`). The program-id keypair is NOT in this repo.
+[toolchain]
+# Build with `anchor build --no-idl`: Anchor 1.2.2 cannot emit the IDL for the
+# `state` seed sha256(initial_pk) (a function of an instruction argument).
+anchor_version = "1.2.2"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+qvault = "7cU6G8HMSj5RitJ3tR8E4QkusZAZc36eARReQbg21huL"
+
+[programs.mainnet]
+qvault = "7cU6G8HMSj5RitJ3tR8E4QkusZAZc36eARReQbg21huL"
+
+[provider]
+cluster = "localnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+# Host-side LiteSVM tests against target/deploy/qvault.so (see docs/solana-program.md).
+test = "cargo test -p qvault-tests --release -- --test-threads=1"
