@@ -1,0 +1,8 @@
+target/
+test-ledger/
+.anchor/
+node_modules/
+**/*.rs.bk
+*-keypair.json
+*.keypair.json
+.env
