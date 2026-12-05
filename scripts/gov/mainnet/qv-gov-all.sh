@@ -50,15 +50,13 @@ if [ "$(onchain_auth)" = "$(me)" ]; then run "6 OtterSec re-verify" qv-gov-6-rev
 
 # Step 7: governance key (refuses to overwrite an existing one).
 if [ ! -e "$GOV_KEY" ]; then run "7 governance key" qv-gov-7-keygen.sh; fi
+STEP="key backup"; echo; echo "================ $STEP ================"; backup_gov_key
 
 # Step 8: gov_init (only once).
 if gov_ro status | grep -q "governance           : not initialised"; then run "8 gov_init" qv-gov-8-init.sh; fi
 
 # Step 9: hand the upgrade authority to the governance PDA (asks you to type MOVE).
 if [ "$(onchain_auth)" = "$(me)" ]; then
-  echo
-  echo ">>> BEFORE typing MOVE: the governance key file is $GOV_KEY"
-  echo ">>> Losing it freezes the program forever. Copy it to two offline places first."
   run "9 move authority" qv-gov-9-move-authority.sh
 fi
 run "10 show" qv-gov-10-show.sh
@@ -78,4 +76,4 @@ echo "deployer : $(bal)"
 echo "demo vault PDA: $(pda_lamports) lamports"
 echo "OtterSec : $(otter_status | head -c 300)"
 echo "log      : $LOG"
-echo "Reminder : back up $GOV_KEY to two offline places."
+echo "key      : $GOV_KEY, copies in ${GOV_KEY_BACKUPS[*]} (+ D: if it was connected)"
