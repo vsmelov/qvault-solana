@@ -215,22 +215,24 @@ Results (2026-12-05, after the flag fix):
 
 ## 8. Governance (quantum-safe, timelocked upgrades)
 
-Spec: `docs/SPEC-qvault-solana-v1.md` §6. Runbook: `scripts/gov/RUNBOOK-governance.md`. Client: `scripts/gov` (`qvault_gov`). Nothing in §1–§7 changed; the governance instructions are additions (`gov_init`, `gov_open_buffer`, `gov_propose_upgrade`, `gov_execute_upgrade`, `gov_cancel`, `gov_propose_rotate`, `gov_execute_rotate`, `gov_propose_close`, `gov_execute_close`).
+Spec: `docs/SPEC-qvault-solana-v1.md` §6. Runbook: `scripts/gov/RUNBOOK-governance.md`. Client: `scripts/gov` (`qvault_gov`). Nothing in §1–§7 changed; the governance instructions are additions (`gov_init`, `gov_open_buffer`, `gov_propose_upgrade`, `gov_execute_upgrade`, `gov_cancel`, `gov_propose_rotate`, `gov_execute_rotate`, `gov_propose_close`, `gov_execute_close`, `gov_propose_verify`, `gov_execute_verify`).
 
-Measured on LiteSVM 0.18.3 with the local `cargo build-sbf` binary (304,928 bytes, up from 192,136) and the real verifier. SLH-DSA verify itself costs about 0.38M CU, as for vaults.
+Measured on LiteSVM 0.18.3 with the **verifiable build** (367,856 bytes; the local `cargo build-sbf` 4.5.0 binary is 344,312 bytes, SBPF v3) and the real verifier, 2026-12-05. SLH-DSA verify itself costs 0.37M to 0.42M CU depending on the digest, as for vaults. The worst case (`gov_propose_upgrade` with the slowest verify and a 368 KB buffer) is about 0.62M CU: more than 2x headroom under the 1.4M transaction limit.
 
 | transaction | CU |
 |---|---|
-| `gov_propose_upgrade` (verify + SHA-256 of a 297 KB buffer) | about 546k |
-| `gov_execute_upgrade` (SHA-256 of the buffer + loader `Upgrade` CPI) | about 169k |
-| `gov_cancel` | about 402k |
-| `gov_propose_close` | about 415k |
-| `gov_execute_close` | about 18k |
+| `gov_propose_upgrade` (verify + SHA-256 of a 336 KB buffer) | 567,561 |
+| `gov_execute_upgrade` (SHA-256 of the buffer + loader `Upgrade` CPI) | 189,106 |
+| `gov_cancel` of an upgrade (verify + loader `Close` of the buffer) | 390,774 |
+| `gov_propose_close` | 404,028 |
+| `gov_execute_close` | 17,898 |
+| `gov_propose_verify` (verify + SHA-256 of the 269,648-byte OtterSec program) | 536,638 |
+| `gov_execute_verify` (`initialize`: SHA-256 of that program + CPI) | 166,447 |
 
 Tests need both builds, then run:
 
 ```bash
 (cd programs/qvault && cargo build-sbf --sbf-out-dir ../../target/deploy)
 (cd programs/qvault && cargo build-sbf --features mock-verify --sbf-out-dir ../../target/mock) && cp target/mock/qvault.so target/deploy/qvault_mock.so
-cargo test --release --workspace -- --test-threads=1     # 4 unit + 22 vault + 10 governance tests
+cargo test --release --workspace -- --test-threads=1     # 4 unit + 22 vault + 12 governance tests (the OtterSec test needs `target/deploy/otter_verify.so`: `solana program dump -um verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC target/deploy/otter_verify.so`; it prints SKIPPED without it)
 ```

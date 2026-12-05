@@ -118,7 +118,7 @@ One governance instance per program (no seed other than the constant). The vault
 
 `GovState` (Borsh after the 8-byte Anchor discriminator; byte offsets in `programs/qvault/src/gov/state.rs`): `version u8, algorithm u16, pk [u8;32], nonce u64, cluster_id [u8;32], bump u8, auth_bump u8, pending`.
 
-`pending = { kind u8, eta i64, proposal_digest [u8;32], buffer Pubkey, buffer_sha256 [u8;32], spill Pubkey, new_algorithm u16, new_pk [u8;32] }`; `kind` 0 = none, 1 = upgrade, 2 = rotate, 3 = close. Unused fields are zero. `spill` is the rent refund of the upgrade buffer, or the recipient of a close.
+`pending = { kind u8, eta i64, proposal_digest [u8;32], buffer Pubkey, buffer_sha256 [u8;32], spill Pubkey, new_algorithm u16, new_pk [u8;32] }`; `kind` 0 = none, 1 = upgrade, 2 = rotate, 3 = close, 6 = OtterSec verify-PDA write (§6.13). Unused fields are zero. `spill` is the rent refund of the upgrade buffer, or the recipient of a close. For kind 6, `buffer` = the verify program id, `buffer_sha256` = its code hash, `new_pk` = SHA-256 of the instruction data.
 
 - **One action at a time.** Every `propose` requires `pending.kind == 0` (`PendingExists`).
 - **Public.** `GovState` is a plain account anyone can read. Wallets should read it and show `kind`, `eta`, `buffer_sha256` before any user moves funds. The program also emits Anchor events `GovProposed`, `GovExecuted`, `GovCancelled`. `scripts/gov` (`qvault_gov status`) prints the same.
@@ -140,6 +140,7 @@ digest = SHA-256("QVAULT-SOL-GOV-v1" ‖ program_id ‖ cluster_id ‖ gov ‖ k
 | 3 | propose close | `SHA-256(recipient)` |
 | 4 | cancel | `SHA-256(proposal_digest of the pending action)` |
 | 5 | init (proof of possession) | `SHA-256(algorithm u16 LE ‖ pk ‖ init_authority)`, with `cluster_id` = 32 zero bytes |
+| 6 | propose OtterSec verify-PDA write (§6.13) | `SHA-256(OTTER_VERIFY_ID ‖ verify_code_sha256 ‖ SHA-256(ix data))` |
 
 The domain differs from the vault domain (`QVAULT-SOLANA-V1`), so a vault signature can never be read as a governance signature, even under the same key. `kind` separates actions, `nonce` stops replay (every signed action bumps it), `deadline` (inclusive, unix seconds) lets a leaked signature go stale, `action_hash` binds every parameter. Failed transactions consume nothing.
 
@@ -189,6 +190,8 @@ Because the governance PDA is the buffer authority, nobody can change the buffer
 
 `gov_cancel(deadline)`: signed over `SHA-256(pending.proposal_digest)`, so it cancels exactly the pending proposal and a cancel signature cannot be reused for another one. Valid before and after `eta`. `NoPending` if nothing is pending.
 
+Cancelling an **upgrade** also closes the proposed loader buffer (loader `Close`, signed by `gov_authority`) and sends its rent to the recorded `spill`. Accounts: `gov, sig_buffer, gov_authority` and the optional `upgrade_buffer, spill, loader` (Anchor optional accounts; the program id stands for "none"), which must equal `pending.buffer` / `pending.spill` (`CancelAccountsMissing`, `PendingAccountMismatch`). Reason (review fix, 2026-12-05): the buffer's authority is the governance PDA and no other instruction ever closes a buffer, so the rent of a cancelled proposal (about 1.9 SOL for the 368 KB build) was locked for good. A buffer handed to `gov_authority` but never proposed is reclaimed the same way: propose it, then cancel. For the same reason `gov_propose_upgrade` refuses `spill == buffer` (`SpillIsBuffer`).
+
 `gov_propose_rotate(deadline, new_algorithm, new_pk)` + `gov_execute_rotate()`: signed by the current key; timelocked like an upgrade; `execute` installs the key (permissionless after `eta`). DEVIATION (from the brief's single `gov_rotate_key`): split into propose and execute, because an action that is signed now and takes effect later has to be stored, and the pending action is exactly that store. After the rotation the old key no longer verifies.
 
 ### 6.8 Close (reclaiming the program rent), irreversible
@@ -209,7 +212,7 @@ pub const GOV_DELAY_SECS: i64 = 60;
 
 ### 6.10 Errors
 
-Appended after the v1 codes (6000..=6015 unchanged): `NotUpgradeAuthority` 6016, `AuthorityNotGovernance`, `BadProgramData`, `ClusterIdUnavailable`, `PendingExists`, `NoPending`, `WrongPendingKind`, `TimelockActive`, `BadUpgradeBuffer`, `BufferAuthorityMismatch`, `BufferHashMismatch`, `PendingAccountMismatch` 6027. Signature, deadline and buffer errors reuse `BadSignature`, `Expired`, `BufferIncomplete`, `BufferVaultMismatch` (6002, 6001, 6003, 6007).
+Appended after the v1 codes (6000..=6015 unchanged): `NotUpgradeAuthority` 6016, `AuthorityNotGovernance`, `BadProgramData`, `ClusterIdUnavailable`, `PendingExists`, `NoPending`, `WrongPendingKind`, `TimelockActive`, `BadUpgradeBuffer`, `BufferAuthorityMismatch`, `BufferHashMismatch`, `PendingAccountMismatch` 6027, then `VerifyCodeMismatch` 6028, `VerifyInstructionMismatch` 6029, `CancelAccountsMissing` 6030, `SpillIsBuffer` 6031. Signature, deadline and buffer errors reuse `BadSignature`, `Expired`, `BufferIncomplete`, `BufferVaultMismatch` (6002, 6001, 6003, 6007).
 
 ### 6.11 Residual risks and non-goals
 
@@ -217,9 +220,40 @@ Appended after the v1 codes (6000..=6015 unchanged): `NotUpgradeAuthority` 6016,
 - **Governance key compromise.** The attacker can propose a malicious upgrade and also cancel the owner's counter-proposal. The only defence is the public delay: users see `kind/eta/buffer_sha256` and exit. That is why the production delay is 180 days and why the prototype's 60 s is not a security delay.
 - **Clock.** `eta` uses the cluster's stake-weighted timestamp, accurate to seconds, not a hard bound.
 - **The verifier is part of the program.** An upgrade can replace `slhdsa-verify` (that is what the timelock protects), and a bug in it breaks both vaults and governance.
-- **Binary size.** Governance adds about 113 KB to the binary (192,136 → 304,928 bytes, local build); the mainnet ProgramData must be extended by about 0.8 SOL of rent.
+- **Binary size.** The verifiable build is 367,856 bytes (executable hash `43fb0ade…32cdc6`; mainnet today: 207,312 bytes). The owner chose to extend ProgramData instead of shrinking: +160,544 bytes, 0.8156 SOL of rent at 5,080 lamports per byte (runbook step 2). `ExtendProgram` stays permissionless after the authority moves (Agave 4.3/4.4 has no `ExtendProgramChecked`; its feature id is a "will be deleted" placeholder), so a later, larger governed upgrade can be extended for by any payer (SIMD-0431: at least 10 KiB per extension).
+- **OtterSec trust (§6.13).** The verify-PDA action makes `gov_authority` sign a CPI into OtterSec's upgradeable program. Pinning its code hash means a changed OtterSec program is refused rather than trusted; it also means every OtterSec redeploy makes pending verify proposals unexecutable (cancel and re-propose).
 - **Not audited.** Same status as the rest of the program.
 
 ### 6.12 Tests
 
-`tests/tests/gov.rs` (10 LiteSVM tests, real verifier, real upgradeable loader): happy path with self-upgrade, buffer modified or swapped, wrong key / replay / expired, cancel, rotate, close after a vault was emptied, `gov_init` by a non-authority and after the authority moved, old Ed25519 key rejected after the move, cross-cluster replay. The existing 22 vault tests run unchanged against the new binary. `scripts/gov/rehearsal.sh` runs the whole runbook against a real validator.
+`tests/tests/gov.rs` (12 LiteSVM tests, real verifier, real upgradeable loader): happy path with self-upgrade, buffer modified or swapped, wrong key / replay / expired, cancel (returns the buffer rent), cancel account checks and `spill != buffer`, the OtterSec verify-PDA action against the mainnet dump of `otter-verify` (initialize, update, close; wrong code hash, other data, unknown instruction, verify program changed between propose and execute), rotate, close after a vault was emptied, `gov_init` by a non-authority and after the authority moved, old Ed25519 key rejected after the move, cross-cluster replay. The existing 22 vault tests run unchanged against the new binary. `scripts/gov/rehearsal-full.sh` runs the whole mainnet runbook (from the old mainnet binary through extend, Ed25519 upgrade, init, authority move, governed no-op upgrade, cancel, OtterSec PDA) against a real validator; `scripts/gov/rehearsal.sh` is the shorter governance-only version.
+
+### 6.13 OtterSec verified-build badge under a governance authority
+
+**Problem.** verify.osec.io trusts the verify PDA `["otter_verify", upgrade_authority, program]` of the OtterSec verify program `verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC` (the id hard-coded as `OTTER_VERIFY_PROGRAM_ID` in `solana-verify` 0.6.1, `src/solana_program.rs`). The PDA can only be written with the upgrade authority's signature. Once the authority is `gov_authority`, nobody can sign for it except this program.
+
+**How `solana-verify` builds the PDA write for a PDA authority.** `solana-verify export-pda-tx <repo> --program-id P --uploader U --commit-hash C [-b IMAGE --library-name L] --encoding base58` (the Squads/multisig path) does not sign or send anything. It reads P's last-deployed slot, clones the repo at C to compute the build arguments, derives `pda = find_program_address(["otter_verify", U, P], OTTER)`, and picks `initialize` if the PDA is missing or empty, `update` otherwise. It prints a legacy transaction (fee payer U, unsigned) with one instruction (plus a ComputeBudget price if `--compute-unit-price > 0`):
+
+```text
+program  verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC
+accounts [pda (w), U (signer), P, System program]          (close: no System program)
+data     disc ‖ borsh InputParams { version: String, git_url: String, commit: String, args: Vec<String>, deployed_slot: u64 }
+disc     initialize af af 6d 1f 0d 98 9b ed | update db c8 58 b0 9e 3f fd 7f | close 62 a5 c9 b1 6c 41 ce 60
+```
+
+The on-chain program (Anchor) creates the PDA with `payer = authority` (`init`), grows it with `realloc::payer = authority` (`update`), and refunds it to the authority (`close`). So the authority must be a writable signer that holds lamports.
+
+**How the governance action wraps it.**
+
+1. `gov_propose_verify(deadline, verify_code_sha256, data_sha256)`, accounts `gov, verify_program_data, sig_buffer`, signed (kind 6) over `SHA-256(OTTER_VERIFY_ID ‖ verify_code_sha256 ‖ SHA-256(data))`. The program hashes the verify program's ProgramData after its 45-byte header (exactly the file `solana program dump` writes) and requires `verify_code_sha256` (`VerifyCodeMismatch`). Records kind 6 with `eta = now + GOV_DELAY_SECS`.
+2. `gov_execute_verify(data)` (permissionless after `eta`), accounts `gov, gov_authority (w), build_params (w), program, verify_program, verify_program_data, system_program`. Requires `SHA-256(data)` = the recorded hash and a known discriminator (`VerifyInstructionMismatch`), **re-hashes the verify program's code** (`VerifyCodeMismatch`), clears `pending`, then `invoke_signed(["qvault-gov-auth", auth_bump])` of the instruction above, with the account list **built by the program**: `build_params` is derived as `["otter_verify", gov_authority, crate::ID]` under the pinned verify program id, `gov_authority` is a writable signer, the program is this program.
+
+The client (`qvault_gov propose-verify|execute-verify --pda-tx <base58>`) decodes the `export-pda-tx` output, checks that its only verify instruction has exactly that account list, and uses only its data.
+
+**Why the code hash is pinned.** Signer privileges travel through a CPI. The verify program is upgradeable by OtterSec (`9VWiUUhg…AqU` today). A changed verify program receiving `gov_authority` as signer could CPI the loader's `Upgrade`, `SetAuthority` or `Close` of this program. With its code hash signed by the governance key and re-checked at execute, only the reviewed code (mainnet slot 294017967, SHA-256 `b501789b…506307a`, 269,648 bytes) ever runs with that signature. If OtterSec redeploys, pending verify proposals fail with `VerifyCodeMismatch`; cancel and re-propose against the new hash after looking at it.
+
+**Nothing generic.** The program id, the three discriminators and the account list are constants of this program; there is no "sign any instruction" path. Rent: `gov_authority` pays the PDA (about 0.004 SOL for typical arguments); fund it with a small amount first. A System account with a balance must stay rent-exempt (≥ 890,880 lamports), so 0.01 SOL is the runbook amount.
+
+**OtterSec side.** After the PDA write, `solana-verify remote submit-job --program-id P --uploader <gov_authority>` queues the rebuild; OtterSec reads the PDA of the uploader that is the program's upgrade authority.
+
+**Order in the runbook.** The first re-verify after the upgrade is done with the Ed25519 key while it is still the authority (one plain `verify-from-repo`). The governed path is for every later upgrade. After the authority moves, OtterSec looks for the PDA of `gov_authority`, so the badge needs one governed write before (or soon after) the next status refresh.
