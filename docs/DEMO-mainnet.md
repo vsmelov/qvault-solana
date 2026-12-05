@@ -107,26 +107,32 @@ Here `ixs` holds one System `Transfer` of 1,000,000 lamports from the authority 
 The CPI is built only from the signed metas, so the right rule is "the outer account grants at least the signed privileges".
 The LiteSVM tests missed it because they always used a separate fee payer. The fix, with tests for "withdraw to my own wallet", ships as a program upgrade followed by re-verification.
 
-## 6. Demo funds still parked
+## 6. Demo funds: returned (2026-12-05)
 
-| where | amount | how it comes back |
-|---|---|---|
-| authority PDA `3SFPXoAG…YtYT9f` | 0.009 SOL | PQ-signed `execute` to the payer, after the upgrade (this doubles as the "withdraw to self" demo) |
-| recipient `CTM2vZ1v…NrC2r5` | 0.001 SOL | plain transfer back to the payer (keypair in the local secrets folder) |
-| `state` PDA rent | ~0.0009 SOL | stays while the vault exists |
-| ProgramData rent | ~1.054 SOL | only if the program is closed |
+Before the upgrade, a second SLH-DSA-signed `execute` (nonce 1) emptied the vault to the recipient, and the recipient sent everything back to the payer.
 
-## 7. Upgrade (fix for §5)
+| step | transaction |
+|---|---|
+| `execute` withdraw-all 0.009 SOL, authority PDA → recipient (402,281 CU; signature in a 9-chunk buffer) | [`jNDT38Qq…KfNRJuF`](https://solscan.io/tx/jNDT38Qq4jiJnA3tFQgfye43X7x3aWuJ4pSpJ88ew34TCxVpS4dTTXxWBqhQ3rHihxgHffipXYE1DccAKfNRJuF) |
+| recipient → payer | [`2pDdXpz7…BCUJRf2XCyZi`](https://solscan.io/tx/2pDdXpz7P1oKcXe5bYJ3qdMXJ9hbH1ssJVTdj2qp6243ip4gzXvxLsSswS5bk35VZaL96aPZV4NtBCUJRf2XCyZi) |
 
-The fix changes one rule in `dispatch.rs`: the outer account must grant **at least** the signed signer/writable privileges, instead of exactly the same flags. The `authority` PDA still can never be an outer signer, and the CPI is still built from the signed metas only. See `docs/solana-program.md` §4.
+The authority PDA `3SFPXoAG…YtYT9f` now holds 0 lamports. Still locked: the `state` PDA rent (~0.0009 SOL, while the vault exists) and the ProgramData rent (only back if the program is closed through governance).
+
+## 7. Upgrade: §5 fix + PQ governance (2026-12-05)
+
+The new build fixes §5 (the outer account must grant **at least** the signed privileges; see `docs/solana-program.md` §4) and adds governance: from now on the program can be upgraded, closed, or have its authority rotated only by a proposal signed with an SLH-DSA-SHA2-128s key, executed after a timelock (60 s in this prototype; planned 180 days for production). Runbook: `scripts/gov/RUNBOOK-governance.md`.
 
 | | |
 |---|---|
-| fixed source | https://github.com/vsmelov/qvault-solana/tree/02fa0ca2127e66aa34e29a9a90b7683086570c40 |
-| new executable hash | `3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27` (207,216 bytes) |
-| upgrade transaction | ‹solscan link› |
-| verify PDA update | ‹solscan link› |
-| OtterSec status after the upgrade | ‹`is_verified`, `on_chain_hash`, `commit`, time› |
-| withdraw-all to the fee payer (`execute`, ~0.009 SOL) | ‹solscan link› |
+| source | https://github.com/vsmelov/qvault-solana/tree/44458d837b17d3789fd9d9651d5f7a35edd23b45 |
+| executable hash | `43fb0ade9fbca4e0c2581a75f0debee3e6def0bdc35720b80de596093b32cdc6` (367,856 bytes, verifiable build) |
+| extend ProgramData | [`3VVpEdKb…faUR4B3F`](https://solscan.io/tx/3VVpEdKbKdLskxQxBnhgtWBbt2vknUZ2vvTQLSCt1EwSBgt5uqW9XhQhegdPTUHEDMVJqyY6Y3V92qFfaUR4B3F) |
+| upgrade | [`DkySxBob…Sjc9513CPw`](https://solscan.io/tx/DkySxBobPuSiWVxxMxm7exJPUtMwmGv11a4Q8TrTYwPkEGLXstGMYtrzG7XBAbhLYttSUwUNXPP5VjSc9513CPw) |
+| `gov_init` (proof of possession of the SLH-DSA key, 9-chunk signature buffer) | [`4A9AXbhB…1xAkv5JCXpDp`](https://solscan.io/tx/4A9AXbhBasrzd3SgcvKcBaP4YFVszk4Jz2RjtHAbg6tDxrKJsJRPTrREyQuTwMmbv3W3aoNYHKMH1xAkv5JCXpDp) |
+| governance PDA `gov` | [`CT8Dze5q…n54dqT4H`](https://solscan.io/account/CT8Dze5qfHdWBJLUEPf3hWVWnk2SsiKVHWVhn54dqT4H), pk `0x203cf1865acadb0c35d4f3278b4e51e756e914b420bddb5a30e5a973088720a5` |
+| upgrade authority → governance PDA `EGHnz2HW…YUwPdjwWsezy` (the Ed25519 deployer key can no longer upgrade) | [`5jKGMMLT…ra2MrX71X1Gx`](https://solscan.io/tx/5jKGMMLTABNcW2ijqTueUyAHXVECN4bPmfYkNCmnYndCADTjxJvHN2JvM9dqyNyMpEdrFzsEujbvra2MrX71X1Gx) |
+| `gov_propose_verify` (SLH-DSA-signed, nonce 2) | [`2oKsVbgz…9jF9agKdEuc5`](https://solscan.io/tx/2oKsVbgzQqhBWn3jR34woNKbAzUexAWFw5B2vVdhftURRWYwr6FXkhpc1kLfjjUdQhAzZY9PzPQ79jF9agKdEuc5) |
+| `gov_execute_verify` after the 60 s timelock: governance PDA writes the OtterSec verify PDA `CsosXZZ8…QxugicbJmfyQJWh` | [`29v218K9…c59QHK5AQG`](https://solscan.io/tx/29v218K9EpKDricj73RM5RnV9WigcYxqQdPUK4jG5Hv1MPs2GBKijUz1jY1NFhw3kNSWoqjjFFfyKrc59QHK5AQG) |
+| OtterSec status | `is_verified: true`, `on_chain_hash` = `executable_hash` = `43fb0ade…32cdc6`, commit `44458d8`: https://verify.osec.io/status/7cU6G8HMSj5RitJ3tR8E4QkusZAZc36eARReQbg21huL |
 
-Procedure and expected SOL: `docs/RUNBOOK-mainnet.md` §6.
+Cost of the whole run (withdraw, extend, upgrade, governance, OtterSec): payer 4.240 → 3.419 SOL, of which 0.816 SOL is the extra ProgramData rent.
