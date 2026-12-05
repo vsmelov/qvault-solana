@@ -61,7 +61,7 @@ Instructions:
   2. Recompute the digest with the current nonce.
   3. Verify SLH-DSA over the buffer contents.
   4. `nonce += 1`.
-  5. For each ix, check that `remaining_accounts` match the signed metas exactly (same pubkeys, order and flags), then `invoke_signed` with the authority seeds.
+  5. For each ix, check `remaining_accounts` against the signed metas: the same pubkeys in the same order, and outer flags that grant **at least** the signed privileges (signed writable ⇒ outer writable; signed signer ⇒ outer signer, except `authority`, which is never an outer signer). Nothing may be left over. Then `invoke_signed` with the authority seeds, building every CPI from the signed metas only. Extra outer privileges are therefore never passed on. They must be accepted, because the fee payer is always a writable signer, also when the signed action names it as a plain recipient ("withdraw to my own wallet"). (Revised 2026-12-05; v1 required exactly equal flags, which made that flow fail with `AccountFlagsMismatch`.)
   - Forbid CPI into the qvault program itself.
   - The only PDA that may be a signer is `authority`.
   - The buffer stays reusable or is closed by the writer.
@@ -70,7 +70,8 @@ Instructions:
 
 Tests (LiteSVM or solana-program-test; the program is built with `cargo build-sbf` / `anchor build`):
 - init and deterministic addresses; SOL deposit and withdrawal through a System transfer CPI; an SPL Token (and ideally Token-2022) transfer from an authority-owned token account;
-- replay (same nonce) fails, an expired deadline fails, a bad or flipped-bit signature fails, a wrong account order or flags fails;
+- replay (same nonce) fails, an expired deadline fails, a bad or flipped-bit signature fails, a wrong account order or missing privileges fail;
+- withdrawal to the fee payer itself (SOL, and tokens to its associated token account) succeeds;
 - a CPI into self is rejected; another writer cannot write my buffer;
 - rotate, after which the old key fails;
 - the measured **CU** for verify and for a full execute.

@@ -8,7 +8,9 @@ use qvault_tests::*;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
+use solana_message::Message;
 use solana_signer::Signer;
+use solana_transaction::Transaction;
 
 const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 const DEADLINE: i64 = NOW + 3_600;
@@ -331,17 +333,112 @@ fn wrong_account_order_or_flags_fail() {
     extra.accounts.push(AccountMeta::new_readonly(Address::new_unique(), false));
     assert_qerr(&env.send(&[cu_limit(1_400_000), extra], &[]), QErr::ExtraAccounts);
 
-    // An extra transaction signer where the signed meta says "not signer".
+    // A meta signed as signer whose outer account is not a signer: a signed
+    // transfer *from a co-signer*, but the relayer does not get its signature.
     let cosigner = env.funded_keypair(LAMPORTS_PER_SOL);
-    let ixs2 = vec![CpiInstruction::from_ix(&system_transfer(&authority, &cosigner.pubkey(), 1_000_000))];
-    let mut signed_extra = signed_execute(&mut env, &key, &state, &ixs2);
-    signed_extra.accounts[5].is_signer = true;
-    assert_qerr(&env.send(&[cu_limit(1_400_000), signed_extra], &[&cosigner]), QErr::AccountFlagsMismatch);
+    let ixs2 = vec![CpiInstruction::from_ix(&system_transfer(&cosigner.pubkey(), &recipient, 1_000_000))];
+    let mut unsigned_cosigner = signed_execute(&mut env, &key, &state, &ixs2);
+    // Layout: [state, authority, buffer, system_program, from=cosigner, to].
+    unsigned_cosigner.accounts[4].is_signer = false;
+    assert_qerr(&env.send(&[cu_limit(1_400_000), unsigned_cosigner], &[]), QErr::AccountFlagsMismatch);
 
     // Nothing moved, nonce unchanged; the untouched instruction still works.
     assert_eq!(env.vault(&state).nonce, 0);
     ok(env.send(&[cu_limit(1_400_000), good], &[]));
     assert_eq!(env.lamports(&recipient), 1_000_000);
+}
+
+/// The fee payer is always a writable signer of the outer transaction. A
+/// signed meta that names it as a plain (non-signer) recipient must still be
+/// accepted: "withdraw to my own wallet" (mainnet bug, AccountFlagsMismatch
+/// 0x177c before the fix). Likewise any extra outer privilege (an outer
+/// signer or writable account where the meta is weaker) is accepted, and the
+/// CPI still runs with the signed, weaker flags.
+#[test]
+fn withdraw_to_fee_payer() {
+    let mut env = Env::new();
+    let (key, state, authority) = setup_vault(&mut env, "to-payer", 2 * LAMPORTS_PER_SOL);
+    let payer = env.payer.pubkey();
+    let ixs = withdraw_ixs(&authority, &payer, LAMPORTS_PER_SOL / 4);
+    let exec = signed_execute(&mut env, &key, &state, &ixs);
+    let before = env.lamports(&payer);
+    ok(env.send(&[cu_limit(1_400_000), exec], &[]));
+    // One signature (the payer's) at 5,000 lamports; the upload was paid by the writer.
+    assert_eq!(env.lamports(&payer), before + LAMPORTS_PER_SOL / 4 - 5_000);
+    assert_eq!(env.lamports(&authority), 2 * LAMPORTS_PER_SOL - LAMPORTS_PER_SOL / 4);
+    assert_eq!(env.vault(&state).nonce, 1);
+
+    // Signer demotion: the recipient also signs the outer transaction and is
+    // marked writable+signer there; the signed meta says writable, non-signer.
+    let cosigner = env.funded_keypair(LAMPORTS_PER_SOL);
+    let ixs = withdraw_ixs(&authority, &cosigner.pubkey(), 1_000_000);
+    let mut exec = signed_execute(&mut env, &key, &state, &ixs);
+    exec.accounts[5].is_signer = true;
+    ok(env.send(&[cu_limit(1_400_000), exec], &[&cosigner]));
+    assert_eq!(env.lamports(&cosigner.pubkey()), LAMPORTS_PER_SOL + 1_000_000);
+
+    // Writable promotion: a read-only signed meta (an extra account the
+    // System transfer ignores) passed writable in the outer transaction.
+    let extra = Address::new_unique();
+    let mut ix = system_transfer(&authority, &payer, 1_000_000);
+    ix.accounts.push(AccountMeta::new_readonly(extra, false));
+    let ixs = vec![CpiInstruction::from_ix(&ix)];
+    let mut exec = signed_execute(&mut env, &key, &state, &ixs);
+    exec.accounts[6].is_writable = true;
+    ok(env.send(&[cu_limit(1_400_000), exec], &[]));
+    assert_eq!(env.vault(&state).nonce, 3);
+}
+
+/// The common "withdraw everything to my wallet" bundle for tokens: the vault
+/// funds the fee payer's associated token account (CreateIdempotent), moves
+/// tokens into it, and sends SOL to the fee payer, who is the token owner.
+#[test]
+fn withdraw_tokens_and_sol_to_fee_payer_ata() {
+    let mut env = Env::new();
+    let (key, state, authority) = setup_vault(&mut env, "to-payer-ata", LAMPORTS_PER_SOL);
+    let (mint, vault_tokens) = setup_token(&mut env, &TOKEN_PROGRAM_ID, &authority, 1_000_000);
+    let payer = env.payer.pubkey();
+    let payer_ata = ata_address(&payer, &mint, &TOKEN_PROGRAM_ID);
+    assert!(env.svm.get_account(&payer_ata).is_none());
+
+    let ixs = vec![
+        CpiInstruction::from_ix(&ata_create_idempotent(&authority, &payer, &mint, &TOKEN_PROGRAM_ID)),
+        CpiInstruction::from_ix(&token_transfer_checked(&TOKEN_PROGRAM_ID, &vault_tokens, &mint, &payer_ata, &authority, 400_000, 6)),
+        CpiInstruction::from_ix(&system_transfer(&authority, &payer, 100_000_000)),
+    ];
+    let exec = signed_execute(&mut env, &key, &state, &ixs);
+    let before = env.lamports(&payer);
+    let meta = ok(env.send(&[cu_limit(1_400_000), exec], &[]));
+
+    let ata = env.svm.get_account(&payer_ata).unwrap();
+    assert_eq!(ata.owner, TOKEN_PROGRAM_ID);
+    assert_eq!(token_owner(&ata.data), payer);
+    assert_eq!(token_amount(&ata.data), 400_000);
+    assert_eq!(token_amount(&env.svm.get_account(&vault_tokens).unwrap().data), 600_000);
+    assert_eq!(env.lamports(&payer), before + 100_000_000 - 5_000);
+    assert_eq!(env.vault(&state).nonce, 1);
+    println!("[cu] execute(ATA create + TransferChecked + SOL, to fee payer): total {} CU", meta.compute_units_consumed);
+}
+
+/// The `authority` PDA as an outer signer is refused. A PDA has no private
+/// key, so such a transaction already fails signature verification before the
+/// program runs; the program's own check (`dispatch::grants`) is covered by
+/// the unit tests in `programs/qvault/src/dispatch.rs`.
+#[test]
+fn authority_as_outer_signer_fails() {
+    let mut env = Env::new();
+    let (key, state, authority) = setup_vault(&mut env, "auth-signer", LAMPORTS_PER_SOL);
+    let ixs = withdraw_ixs(&authority, &Address::new_unique(), 1_000_000);
+    let mut exec = signed_execute(&mut env, &key, &state, &ixs);
+    // Layout: [state, authority, buffer, system_program, from=authority, to].
+    exec.accounts[4].is_signer = true;
+    env.svm.expire_blockhash();
+    let msg = Message::new(&[cu_limit(1_400_000), exec], Some(&env.payer.pubkey()));
+    assert_eq!(msg.header.num_required_signatures, 2, "authority became a required signer");
+    let mut tx = Transaction::new_unsigned(msg);
+    tx.partial_sign(&[&env.payer], env.svm.latest_blockhash());
+    assert!(env.svm.send_transaction(tx).is_err());
+    assert_eq!(env.vault(&state).nonce, 0);
 }
 
 /// SPEC: "The only PDA that may be a signer is `authority`". A signed meta

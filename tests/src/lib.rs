@@ -36,6 +36,7 @@ pub const SYSTEM_PROGRAM_ID: Address = Address::from_str_const("1111111111111111
 pub const COMPUTE_BUDGET_ID: Address = Address::from_str_const("ComputeBudget111111111111111111111111111111");
 pub const TOKEN_PROGRAM_ID: Address = Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 pub const TOKEN_2022_PROGRAM_ID: Address = Address::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+pub const ATA_PROGRAM_ID: Address = Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 pub const ALG_SLH_DSA_SHA2_128S: u16 = 0x0201;
 pub const SIG_LEN: usize = 7_856;
@@ -594,4 +595,25 @@ pub fn token_amount(data: &[u8]) -> u64 {
 /// Token account `owner` field (offset 32).
 pub fn token_owner(data: &[u8]) -> Address {
     Address::from(<[u8; 32]>::try_from(&data[32..64]).unwrap())
+}
+
+/// Associated token account of `wallet` for `mint` under `token_program`.
+pub fn ata_address(wallet: &Address, mint: &Address, token_program: &Address) -> Address {
+    Address::find_program_address(&[wallet.as_ref(), token_program.as_ref(), mint.as_ref()], &ATA_PROGRAM_ID).0
+}
+
+/// Associated Token Account `CreateIdempotent` (tag 1). `funder` pays the rent.
+pub fn ata_create_idempotent(funder: &Address, wallet: &Address, mint: &Address, token_program: &Address) -> Instruction {
+    Instruction {
+        program_id: ATA_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(*funder, true),
+            AccountMeta::new(ata_address(wallet, mint, token_program), false),
+            AccountMeta::new_readonly(*wallet, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        data: vec![1],
+    }
 }

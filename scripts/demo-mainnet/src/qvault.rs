@@ -11,8 +11,15 @@ pub const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("111111111111111111
 pub const COMPUTE_BUDGET_ID: Pubkey = Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
 pub const ALG_SLH_DSA_SHA2_128S: u16 = 0x0201;
 pub const TAG_EXECUTE: u8 = 1;
-/// Signature bytes per `write_buffer` transaction (8 transactions of ≤ 1,232 bytes).
-pub const WRITE_CHUNK: usize = 982;
+/// Signature bytes per `write_buffer` transaction.
+///
+/// The program accepts any chunk size (offset ≤ len, end ≤ SIG_LEN). The LiteSVM
+/// tests use 982 B (8 transactions) because they send no ComputeBudget
+/// instructions. On mainnet every transaction also carries SetComputeUnitLimit
+/// and SetComputeUnitPrice, which add 52 bytes (the ComputeBudget program key
+/// plus two instructions), so 982 B makes a 1,254-byte transaction, over the
+/// 1,232-byte limit. 950 B fits with margin: 9 transactions of ≤ 1,222 bytes.
+pub const WRITE_CHUNK: usize = 950;
 
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();

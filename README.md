@@ -36,7 +36,7 @@ The program (see `docs/solana-program.md` §6):
 
 ```bash
 solana-verify build --library-name qvault                  # reproducible build in Docker
-solana-verify get-executable-hash target/deploy/qvault.so  # 5cd7f6ca44da87482d4af71714a4181d251e4a9cb6223d05b18721b915b266b8
+solana-verify get-executable-hash target/deploy/qvault.so  # 3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27
 cargo test -p qvault-tests --release -- --nocapture        # LiteSVM against target/deploy/qvault.so
 ```
 

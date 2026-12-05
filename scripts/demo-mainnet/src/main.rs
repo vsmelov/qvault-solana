@@ -3,7 +3,11 @@
 //! ```text
 //! demo_mainnet check  --program-id <ID> --expected-hash <HEX> [--rpc URL]
 //! demo_mainnet run    --program-id <ID> --expected-hash <HEX> --payer <keypair.json>
-//!                     --vault-key <slhdsa-key.json> [--rpc URL] [--cu-price MICROLAMPORTS] [--out DIR]
+//!                     --vault-key <slhdsa-key.json> [--recipient PUBKEY (default: payer)]
+//!                     [--rpc URL] [--cu-price MICROLAMPORTS] [--out DIR]
+//! demo_mainnet withdraw-all --program-id <ID> --expected-hash <HEX> --payer <keypair.json>
+//!                     --vault-key <slhdsa-key.json> [--recipient PUBKEY (default: payer)]
+//!                     [--rpc URL] [--cu-price MICROLAMPORTS] [--out DIR]
 //! demo_mainnet verify-files --dir DIR
 //! ```
 //!
@@ -11,13 +15,17 @@
 //! (`gate.rs`) and sends nothing otherwise. Then:
 //!  1. `init_vault` for the vault key (skipped if the vault exists);
 //!  2. deposit 0.01 SOL into the `authority` PDA (skipped if it already holds it);
-//!  3. sign an Execute (System transfer of 0.001 SOL authority → payer) with
-//!     SLH-DSA (FIPS 205, Algorithm 22), upload it with `open_buffer` +
-//!     8 × `write_buffer`, and `execute` it;
+//!  3. sign an Execute (System transfer of 0.001 SOL authority → recipient,
+//!     by default the payer) with SLH-DSA (FIPS 205, Algorithm 22), upload it
+//!     with `open_buffer` + `write_buffer` × 9, and `execute` it;
 //!  4. negative case "replay": the identical `execute` again → must fail;
 //!  5. negative case "flipped bit": a signature for the next nonce with one bit
 //!     flipped → must fail;
 //!  6. `close_buffer` (rent back).
+//!
+//! `withdraw-all` passes the same gate, then signs one Execute that moves the
+//! authority PDA's whole balance to the recipient (default: the payer, which
+//! needs the program fix of 2026-12-05), and closes the buffer.
 //!
 //! Negative cases are sent with `skip_preflight` so they land on-chain as
 //! failed transactions. Secret keys are never printed. Every transaction is
@@ -88,8 +96,9 @@ fn real_main() -> Result<(), String> {
             Ok(())
         }
         "run" => run(&o),
+        "withdraw-all" => withdraw_all(&o),
         "verify-files" => verify_files(opt(&o, "dir")?),
-        _ => Err("usage: demo_mainnet check|run|verify-files … (see the source header)".into()),
+        _ => Err("usage: demo_mainnet check|run|withdraw-all|verify-files … (see the source header)".into()),
     }
 }
 
@@ -113,6 +122,7 @@ struct Demo {
     cu_price: u64,
     log: Vec<Entry>,
     out: String,
+    run_id: u64,
 }
 
 impl Demo {
@@ -207,7 +217,8 @@ impl Demo {
                 e.result
             );
         }
-        std::fs::write(format!("{}/demo-log.md", self.out), md).map_err(|e| e.to_string())
+        // One log per run, so a resumed run does not overwrite the earlier steps.
+        std::fs::write(format!("{}/demo-log-{}.md", self.out, self.run_id), md).map_err(|e| e.to_string())
     }
 
     /// Opens the payer's buffer if needed and uploads `sig` (8 transactions).
@@ -218,9 +229,10 @@ impl Demo {
             let ix = ix_open_buffer(&self.program, state, &writer);
             self.send("open_buffer", 30_000, &[ix], true)?;
         }
+        let n = sig.len().div_ceil(WRITE_CHUNK);
         for (i, chunk) in sig.chunks(WRITE_CHUNK).enumerate() {
             let ix = ix_write_buffer(&self.program, &writer, &buffer, (i * WRITE_CHUNK) as u16, chunk);
-            self.send(&format!("write_buffer {}/8 ({label})", i + 1), 20_000, &[ix], true)?;
+            self.send(&format!("write_buffer {}/{n} ({label})", i + 1), 20_000, &[ix], true)?;
         }
         Ok(buffer)
     }
@@ -248,7 +260,8 @@ fn run(o: &HashMap<String, String>) -> Result<(), String> {
     println!("vault pk   : 0x{}", hex(&key.pk));
     println!("state      : {state}");
     println!("authority  : {authority}");
-    let mut d = Demo { rpc, payer, program, cu_price, log: Vec::new(), out: out.clone() };
+    let run_id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mut d = Demo { rpc, payer, program, cu_price, log: Vec::new(), out: out.clone(), run_id };
 
     // 1. init_vault
     if d.rpc.get_account(&state).is_err() {
@@ -268,7 +281,12 @@ fn run(o: &HashMap<String, String>) -> Result<(), String> {
         return Err("vault state does not hold this key".into());
     }
     let deadline = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3_600;
-    let ixs = vec![CpiInstruction::from_ix(&system_transfer(&authority, &d.payer.pubkey(), WITHDRAW_LAMPORTS))];
+    // The recipient may be the fee payer since the 2026-12-05 program fix
+    // (outer flags must only *cover* the signed ones). With the older binary
+    // a payer recipient fails with AccountFlagsMismatch (0x177c).
+    let recipient = recipient_or_payer(o, &d.payer.pubkey())?;
+    println!("recipient  : {recipient}");
+    let ixs = vec![CpiInstruction::from_ix(&system_transfer(&authority, &recipient, WITHDRAW_LAMPORTS))];
     let digest = execute_digest(&program, &state, vault.nonce, deadline, &ixs);
     let sig = key.sign(&digest);
     if !pq::verify(&key.pk, &digest, &sig) {
@@ -279,7 +297,7 @@ fn run(o: &HashMap<String, String>) -> Result<(), String> {
 
     let buffer = d.upload(&state, &sig, "valid sig")?;
     let exec = ix_execute(&program, &state, &buffer, deadline, &ixs);
-    let ok = d.send("execute: 0.001 SOL authority -> payer", 800_000, &[exec.clone()], true)?;
+    let ok = d.send("execute: 0.001 SOL authority -> recipient", 800_000, &[exec.clone()], true)?;
     if !ok {
         return Err("execute failed".into());
     }
@@ -303,11 +321,80 @@ fn run(o: &HashMap<String, String>) -> Result<(), String> {
     let nonce = parse_vault(&d.rpc.get_account(&state).map_err(|e| e.to_string())?.data).map(|v| v.nonce);
     println!("\nfinal nonce: {nonce:?}; authority balance {} lamports", d.rpc.get_balance(&authority).unwrap_or(0));
     println!("payer: {:.6} SOL -> {:.6} SOL (spent {:.6})", balance0 as f64 / 1e9, balance1 as f64 / 1e9, (balance0 as f64 - balance1 as f64) / 1e9);
-    println!("log: {out}/demo-log.md");
+    println!("log: {out}/demo-log-{run_id}.md");
     if replay_ok || flip_ok {
         return Err("a NEGATIVE case succeeded on-chain: investigate before anything else".into());
     }
     println!("DEMO OK: valid execute succeeded, replay and flipped bit failed on-chain");
+    Ok(())
+}
+
+/// `--recipient`, or the payer when it is not given.
+fn recipient_or_payer(o: &HashMap<String, String>, payer: &Pubkey) -> Result<Pubkey, String> {
+    match o.get("recipient") {
+        Some(r) => r.parse().map_err(|_| "bad --recipient".to_string()),
+        None => Ok(*payer),
+    }
+}
+
+/// Returns the demo funds: one signed Execute that moves the authority PDA's
+/// whole balance to the recipient (default: the payer). The authority is a
+/// zero-data System account, so draining it to 0 lamports is allowed.
+fn withdraw_all(o: &HashMap<String, String>) -> Result<(), String> {
+    let rpc = rpc(o);
+    let program: Pubkey = opt(o, "program-id")?.parse().map_err(|_| "bad --program-id")?;
+    println!("== gate: is the deployed program the verified build?");
+    gate::require_verified(&rpc, &program, opt(o, "expected-hash")?)?;
+    println!("GATE OK\n");
+
+    let payer = read_keypair_file(opt(o, "payer")?).map_err(|e| format!("payer keypair: {e}"))?;
+    let key = VaultKey::load(opt(o, "vault-key")?)?;
+    let out = o.get("out").cloned().unwrap_or("demo-out/withdraw-all".into());
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let cu_price: u64 = o.get("cu-price").map(|s| s.parse().unwrap_or(10_000)).unwrap_or(10_000);
+    let recipient = recipient_or_payer(o, &payer.pubkey())?;
+
+    let state = state_pda(&program, &key.pk);
+    let authority = authority_pda(&program, &state);
+    let vault = parse_vault(&rpc.get_account(&state).map_err(|e| format!("vault state: {e}"))?.data).ok_or("bad vault state")?;
+    if vault.pk != key.pk || vault.algorithm != ALG_SLH_DSA_SHA2_128S {
+        return Err("vault state does not hold this key".into());
+    }
+    let amount = rpc.get_balance(&authority).map_err(|e| e.to_string())?;
+    let payer_before = rpc.get_balance(&payer.pubkey()).map_err(|e| e.to_string())?;
+    println!("state      : {state}");
+    println!("authority  : {authority} ({:.9} SOL)", amount as f64 / 1e9);
+    println!("recipient  : {recipient}{}", if recipient == payer.pubkey() { " (= payer)" } else { "" });
+    if amount == 0 {
+        println!("nothing to withdraw");
+        return Ok(());
+    }
+    let run_id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mut d = Demo { rpc, payer, program, cu_price, log: Vec::new(), out: out.clone(), run_id };
+
+    let deadline = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 3_600;
+    let ixs = vec![CpiInstruction::from_ix(&system_transfer(&authority, &recipient, amount))];
+    let digest = execute_digest(&program, &state, vault.nonce, deadline, &ixs);
+    let sig = key.sign(&digest);
+    if !pq::verify(&key.pk, &digest, &sig) {
+        return Err("RustCrypto does not verify our own signature; aborting".into());
+    }
+    write_artifacts(&out, &key.pk, &digest, &sig, vault.nonce, deadline, &program, &state)?;
+    println!("digest     : 0x{} (nonce {}, deadline {deadline})", hex(&digest), vault.nonce);
+
+    let buffer = d.upload(&state, &sig, "withdraw-all")?;
+    let exec = ix_execute(&program, &state, &buffer, deadline, &ixs);
+    let ok = d.send(&format!("execute: withdraw all {:.9} SOL authority -> recipient", amount as f64 / 1e9), 800_000, &[exec], true)?;
+    let close = ix_close_buffer(&program, &d.payer.pubkey(), &buffer);
+    d.send("close_buffer (rent back)", 30_000, &[close], true)?;
+    if !ok {
+        return Err("withdraw-all execute failed".into());
+    }
+    let left = d.rpc.get_balance(&authority).unwrap_or(0);
+    let payer_after = d.rpc.get_balance(&d.payer.pubkey()).map_err(|e| e.to_string())?;
+    println!("\nauthority now {left} lamports; payer {:.9} -> {:.9} SOL", payer_before as f64 / 1e9, payer_after as f64 / 1e9);
+    println!("log: {out}/demo-log-{run_id}.md");
+    println!("WITHDRAW-ALL OK");
     Ok(())
 }
 

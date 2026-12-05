@@ -80,13 +80,17 @@ Borsh encodes `Vec<T>` as a `u32` LE count followed by the items. `CpiAccountMet
 **Step 5 rules:**
 - No CPI into the qvault program itself (`SelfCpiForbidden`).
 - The group's first account is the signed `program_id` (`ProgramMismatch`).
-- Every account has the signed pubkey (`AccountMismatch`) and the same `is_writable` (`AccountFlagsMismatch`).
-- `is_signer`:
-  - The `authority` PDA may be a signed signer. `invoke_signed` grants it, and it is never a transaction signer.
-  - For any other account, `is_signer` must equal the signed flag. So the only PDA that can ever sign is `authority`.
+- Every account has the signed pubkey at the signed position (`AccountMismatch`).
+- The outer account grants **at least** the signed privileges (`AccountFlagsMismatch`):
+  - writable: a signed writable meta needs a writable outer account; a signed read-only meta accepts either;
+  - signer: the `authority` PDA is **never** an outer signer (`invoke_signed` grants its signature). For any other account, a signed signer meta needs an outer signer, so the only PDA that can ever sign is `authority`. A signed non-signer meta accepts either.
 - Nothing may be left over (`ExtraAccounts`) or missing (`MissingAccounts`).
 - The CPI is built from the **signed** metas, never from the flags the relayer supplies.
-- Solana gives one writable flag per key per transaction. A key that is used twice must therefore be signed with the same `is_writable` everywhere.
+- A key has one set of outer flags per transaction. If it is used several times, the outer flags must cover its strongest signed use. Mixed signed flags for one key are fine.
+
+**Why "at least" and not "equal" (fixed 2026-12-05).** The fee payer is always a writable signer. Version 1 compared the flags exactly, so a signed System transfer to the fee payer (recipient meta: writable, non-signer) failed on mainnet with `AccountFlagsMismatch` (0x177c), even though verify had passed (about 376k CU). That made "withdraw to my own wallet" impossible.
+
+Accepting extra outer privileges is safe. The callee only gets the privileges listed in the CPI's own `AccountMeta`s, plus `authority`'s signature from `invoke_signed`; the runtime lets a CPI demote the caller's privileges but never escalate them. qvault copies those metas from the signed payload, so the callee sees exactly what the PQ key signed, whatever extra flags the relayer adds. The check only has to make sure that the signed privileges are actually available. Unit tests in `dispatch.rs` cover the full truth table of the rule.
 
 **Failure semantics:** if any CPI fails, the whole transaction aborts, including the nonce bump, as on EVM. Because SLH-DSA is stateless, the same signed action can simply be retried; the `failing_cpi_reverts_nonce` test covers this. Re-entrancy into qvault is impossible on Solana (A→B→A is forbidden), and the nonce is persisted before any CPI anyway.
 
@@ -139,16 +143,18 @@ The mainnet binary is built reproducibly with `solana-verify` 0.6.1 in Docker. T
 
 ```bash
 cd solana
-solana-verify build --library-name qvault           # target/deploy/qvault.so
+solana-verify build --library-name qvault -b solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd   # target/deploy/qvault.so
 solana-verify get-executable-hash target/deploy/qvault.so
 ```
 
 | | |
 |---|---|
-| `qvault.so` size | 207,312 bytes |
-| executable hash (`solana-verify get-executable-hash`) | `5cd7f6ca44da87482d4af71714a4181d251e4a9cb6223d05b18721b915b266b8` |
-| plain `sha256sum qvault.so` | `4e9429617c3d30a66fb71ee5c94b518d99fb6b5faa7981035103f204135685f3` |
-| LiteSVM suite against this exact `.so` | 19/19 passed |
+| `qvault.so` size | 207,216 bytes |
+| executable hash (`solana-verify get-executable-hash`) | `3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27` |
+| plain `sha256sum qvault.so` | `fbc6691f857f9959cdf5014348dd26ff0bf1c5b2aaa822621cc137d0dcb462a8` |
+| LiteSVM suite against this exact `.so` | 22/22 passed |
+
+This is the build with the flag fix of 2026-12-05 (§4). The first mainnet deployment (commit `f27bf86`) was 207,312 bytes with hash `5cd7f6ca44da87482d4af71714a4181d251e4a9cb6223d05b18721b915b266b8`; its ProgramData keeps 207,312 bytes reserved, so the upgrade needs no `extend`.
 
 The executable hash is what `solana-verify get-program-hash` and verify.osec.io report for the deployed program. It is SHA-256 of the program bytes with trailing zero bytes stripped, so it equals the hash of the file whenever the file ends in a non-zero byte. The verifiable build differs from the local `anchor build` binary (192,168 bytes, `cargo-build-sbf` 4.5.0). Only the verifiable build is deployed. Its CU on the test suite (for example a System-transfer `execute` at 399,620 CU, verify 389,266 CU) lies inside the ranges above.
 
@@ -177,7 +183,10 @@ Real signatures come from RustCrypto `slh-dsa` (`slh_keygen_internal` with test-
 | `expired_deadline_fails` | `deadline + 1` fails, `deadline` passes |
 | `flipped_bit_and_wrong_key_signatures_fail` | bit flips in R, FORS and the last HT layer; another key; another action; the buffer can be reused |
 | `incomplete_buffer_fails` | an incomplete buffer is refused |
-| `wrong_account_order_or_flags_fail` | swapped order, dropped writable flag, substituted account, wrong program, missing or extra accounts, an unsigned co-signer |
+| `wrong_account_order_or_flags_fail` | swapped order, dropped writable flag, substituted account, wrong program, missing or extra accounts, a signed co-signer that does not sign the transaction |
+| `withdraw_to_fee_payer` | SOL to the fee payer itself (the mainnet bug); an outer signer where the meta is a non-signer; an outer writable where the meta is read-only |
+| `withdraw_tokens_and_sol_to_fee_payer_ata` | one action: the vault funds the fee payer's ATA (`CreateIdempotent`), `TransferChecked` into it, SOL to the fee payer |
+| `authority_as_outer_signer_fails` | the `authority` PDA as an outer signer is refused (the transaction cannot even be signed; the program rule is unit-tested) |
 | `only_authority_pda_may_sign` | another PDA marked as signer is refused |
 | `cpi_into_self_rejected` | a CPI into qvault is refused |
 | `failing_cpi_reverts_nonce` | a failing CPI does not bump the nonce, and a retry works |
@@ -187,16 +196,17 @@ Real signatures come from RustCrypto `slh-dsa` (`slh_keygen_internal` with test-
 | `rotate_then_old_key_fails` | rotate; the old key fails; an Execute signature does not pass as a Rotate; the new key works; the authority is unchanged |
 | `compute_units` | the CU of verify and of a full execute over 20 digests |
 
-Results (2026-12-04):
-- real verifier: **19/19 passed**;
-- `mock-verify` build: 19/19 passed (with the mock, the bit-flip case only flips byte 0, the only part the mock checks);
-- host unit tests: 2/2 passed.
+Results (2026-12-05, after the flag fix):
+- real verifier: **22/22 passed**;
+- `mock-verify` build: 22/22 passed (with the mock, the bit-flip case only flips byte 0, the only part the mock checks);
+- host unit tests: 4/4 passed (Borsh layout; the flag rule's truth table, including `authority`);
+- against the previously deployed binary (hash `5cd7f6ca…66b8`), `withdraw_to_fee_payer` and `withdraw_tokens_and_sol_to_fee_payer_ata` fail with `AccountFlagsMismatch` (0x177c). This reproduces the mainnet bug.
 
 ## 8. Open risks / notes
 
 - **Not audited.** The verifier (stream 4) and this program both need an independent review.
 - **Transaction count:** one action takes 1 `open_buffer` (only the first time), 8 `write_buffer` transactions and 1 `execute`. With legacy or v0 transactions this is 9–10 transactions. The spec's "2–3 transactions" needs a larger transaction format (v1), which has not been tested here.
-- **Strict writable equality** (see §4) can reject legitimate bundles that use one key with mixed flags. Sign them with consistent flags.
+- **Write transactions on mainnet:** the 982-byte chunk (8 transactions) fits only without ComputeBudget instructions. With `SetComputeUnitLimit` and `SetComputeUnitPrice` the demo client uses 950-byte chunks, which makes 9 write transactions.
 - **`init_vault` seed covers only `sha256(pk)`.** That is fine while only one algorithm exists. If more algorithms are added, the algorithm id should go into the seed, so that a vault cannot be created for the same key bytes under another algorithm.
 - **Signing hazards:** a signer can authorize `Assign`/`Allocate` of `authority`, or drop it below the rent minimum (which the runtime rejects). The CPI payload is fully trusted once it is signed.
 - **No IDL yet** (see §6); clients encode instructions by hand, as `tests/src/lib.rs` does.

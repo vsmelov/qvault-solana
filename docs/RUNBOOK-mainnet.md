@@ -12,7 +12,7 @@ The person who owns the deployer key runs every command that moves SOL. Run the 
 |---|---|
 | program id | `7cU6G8HMSj5RitJ3tR8E4QkusZAZc36eARReQbg21huL` (`declare_id!` in `programs/qvault/src/lib.rs`, `Anchor.toml`) |
 | `qvault.so` size | 207,312 bytes (`--max-len 207312`, no spare room) |
-| expected executable hash | `5cd7f6ca44da87482d4af71714a4181d251e4a9cb6223d05b18721b915b266b8` |
+| expected executable hash | `5cd7f6ca44da87482d4af71714a4181d251e4a9cb6223d05b18721b915b266b8` (first deployment, commit `f27bf86`; the fixed build is in §6) |
 | build image | `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` (Solana 4.3.0, chosen by `[workspace.metadata.cli]` in `Cargo.toml`) |
 | tools | Agave CLI 4.4.2, `solana-verify` 0.6.1, Docker Engine, all inside WSL `Ubuntu-22.04` |
 | priority fee | 10,000 micro-lamports per CU everywhere (`solana-verify` defaults to 100,000) |
@@ -166,7 +166,60 @@ Fees total about 0.00015 SOL. The net cost is about 0.0101 SOL. Of that, 0.009 S
 
 The outputs go to `$QV/docs/demo-mainnet/`: `demo-log.md` (transaction table with Solscan links and CU), `vault_pk.bin`, `vault_pk.pem`, `digest.bin`, `sig.bin` and `values.txt`. These are public data. Copy them into `docs/DEMO-mainnet.md`.
 
-## Expected deployer balance
+## Lessons from the first mainnet run (2026-12-05)
+
+These apply to every step above and below.
+
+- **RPC.** The public RPC silently dropped most of the ~210 deploy write transactions. Use a dedicated RPC; we used Helius. Keep its URL in a local env file (`HELIUS_RPC_URL=`) and never print it: the scripts mask `api-key=` in every output line.
+- **Priority fee.** 10,000 micro-lamports/CU was too low to land the writes reliably; the scripts use **200,000**. The fees stay small: deploy, both verify PDA writes and the demo cost about 0.005 SOL in fees together.
+- **PowerShell 5.1.** `wsl -d Ubuntu-22.04 -- bash -lc '…'` mangles quoting and expands `$VARS` too early. Put the commands into a bash script inside WSL and run it with `wsl -d Ubuntu-22.04 --exec bash /root/<script>.sh`.
+- **OtterSec image.** The remote verifier answers "No compatible Docker image found for Solana version 4.3.0" unless the verify PDA carries the image explicitly. Pass `-b solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` to `verify-from-repo`.
+- **Buffers.** After a failed deploy or upgrade, close the half-written buffer (`solana program close --buffers`) before starting a new one; it refunds the buffer rent.
+- **Write chunk.** With `SetComputeUnitLimit` + `SetComputeUnitPrice` in every transaction, a 982-byte signature chunk overflows the 1,232-byte packet. The demo client uses 950 bytes (9 writes).
+
+## 6. Upgrade to the fixed program (2026-12-05)
+
+The first deployment (`f27bf86`, hash `5cd7f6ca…66b8`) rejected a withdrawal to the fee payer itself with `AccountFlagsMismatch` (0x177c); see `docs/DEMO-mainnet.md` §5 and `docs/solana-program.md` §4. The fix is deployed as an upgrade of the same program id and then re-verified.
+
+| | |
+|---|---|
+| new commit | `NEW_COMMIT`, recorded in `docs/DEMO-mainnet.md` §7 |
+| new executable hash | `3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27` |
+| new `qvault.so` size | 207,216 bytes (reserved: 207,312) |
+| extend needed | no: 207,216 ≤ 207,312 reserved (the script checks and extends only if needed) |
+
+The scripts live in WSL under `/root` (they hold local paths, so they are not in this repository):
+
+| script | what it does | moves SOL |
+|---|---|---|
+| `/root/qv-common.sh` | sourced by the others: `~/qvault.env`, `/root/qvault-upgrade.env` (`NEW_COMMIT`, `NEW_HASH`, `NEW_LEN`, `NEW_SO`), the Helius URL, masking | – |
+| `/root/qv-upgrade.sh` | checks the new `.so` hash and the upgrade authority; closes leftover buffers; extends ProgramData if needed; `solana program deploy` to the same program id (writes a buffer, then `Upgrade`); stops unless the on-chain hash equals `NEW_HASH` | yes |
+| `/root/qv-reverify.sh` | stops unless the on-chain hash is `NEW_HASH` and the commit is on GitHub; `verify-from-repo --skip-build -y -b <image>` with the new commit (updates the verify PDA); `remote submit-job`; prints the OtterSec status | yes (fee) |
+| `/root/qv-withdraw-all.sh` | `demo_mainnet withdraw-all`: passes the gate with `NEW_HASH`, then one SLH-DSA-signed `execute` moves the whole authority PDA balance to the fee payer itself (the flow the fix enables), and closes the buffer | yes |
+
+Order (PowerShell, one line each; check each step's last line before the next):
+
+```powershell
+wsl -d Ubuntu-22.04 --exec bash /root/qv-upgrade.sh        # ends with HASH MATCH OK
+wsl -d Ubuntu-22.04 --exec bash /root/qv-reverify.sh       # ends with VERIFIED OK (or re-check the status URL a few minutes later)
+wsl -d Ubuntu-22.04 --exec bash /root/qv-withdraw-all.sh   # ends with WITHDRAW-ALL OK
+```
+
+`qv-reverify.sh` needs the new commit on `github.com/vsmelov/qvault-solana`.
+
+**Expected SOL** (deployer balance before the upgrade: 2.437455 SOL):
+
+| step | SOL | note |
+|---|---|---|
+| upgrade: buffer | −1.0535 temporarily | the upgrade buffer (207,216 + 37 bytes) is closed by `Upgrade` and its rent returns to the deployer |
+| upgrade: extend | 0 | not needed; it would cost 5,080 lamports per extra byte, kept as ProgramData rent |
+| upgrade: fees | ≈ −0.001 to −0.003 | about 210 writes × 5,000 lamports plus the priority fee (the CLI sets each write's CU limit by simulation) |
+| re-verify | ≈ −0.0001 | PDA update fee; the PDA already holds the `-b` image argument, so it does not grow |
+| withdraw-all | +0.009 − ≈ 0.0003 | 0.009 SOL comes back from the authority PDA; the signature buffer (0.0408) is refunded at `close_buffer`; 12 transactions: 0.00006 base + ≈ 0.0002 priority (mostly the 800k-CU `execute`) |
+
+Expected balances: ≈ 2.435 after the upgrade (≈ 1.38 at the lowest point, while the buffer is open), ≈ 2.435 after re-verification, ≈ 2.443 after the withdrawal.
+
+## Expected deployer balance (first deployment)
 
 Starting balance: 3.50779426 SOL.
 

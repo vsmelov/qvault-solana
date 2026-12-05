@@ -40,8 +40,9 @@ pub enum QVaultError {
     /// A remaining account's pubkey differs from the signed meta at that position.
     #[msg("CPI account does not match the signed account meta")]
     AccountMismatch,
-    /// A remaining account's signer/writable flags differ from the signed meta.
-    #[msg("CPI account flags do not match the signed account meta")]
+    /// A remaining account lacks a signer/writable privilege that the signed
+    /// meta requires, or the `authority` PDA appears as an outer signer.
+    #[msg("CPI account does not grant the signed signer/writable privileges")]
     AccountFlagsMismatch,
     /// A signed instruction targets the qvault program itself.
     #[msg("CPI into the qvault program is forbidden")]
