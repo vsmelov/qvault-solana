@@ -183,7 +183,7 @@ The first deployment (`f27bf86`, hash `5cd7f6ca…66b8`) rejected a withdrawal t
 
 | | |
 |---|---|
-| new commit | `NEW_COMMIT`, recorded in `docs/DEMO-mainnet.md` §7 |
+| new commit | `02fa0ca2127e66aa34e29a9a90b7683086570c40` (`NEW_COMMIT`) |
 | new executable hash | `3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27` |
 | new `qvault.so` size | 207,216 bytes (reserved: 207,312) |
 | extend needed | no: 207,216 ≤ 207,312 reserved (the script checks and extends only if needed) |

@@ -115,3 +115,18 @@ The LiteSVM tests missed it because they always used a separate fee payer. The f
 | recipient `CTM2vZ1v…NrC2r5` | 0.001 SOL | plain transfer back to the payer (keypair in the local secrets folder) |
 | `state` PDA rent | ~0.0009 SOL | stays while the vault exists |
 | ProgramData rent | ~1.054 SOL | only if the program is closed |
+
+## 7. Upgrade (fix for §5)
+
+The fix changes one rule in `dispatch.rs`: the outer account must grant **at least** the signed signer/writable privileges, instead of exactly the same flags. The `authority` PDA still can never be an outer signer, and the CPI is still built from the signed metas only. See `docs/solana-program.md` §4.
+
+| | |
+|---|---|
+| fixed source | https://github.com/vsmelov/qvault-solana/tree/02fa0ca2127e66aa34e29a9a90b7683086570c40 |
+| new executable hash | `3b9270aa9c2c413258683c71e38953debcdcce59d321c59e2845678f62cebc27` (207,216 bytes) |
+| upgrade transaction | ‹solscan link› |
+| verify PDA update | ‹solscan link› |
+| OtterSec status after the upgrade | ‹`is_verified`, `on_chain_hash`, `commit`, time› |
+| withdraw-all to the fee payer (`execute`, ~0.009 SOL) | ‹solscan link› |
+
+Procedure and expected SOL: `docs/RUNBOOK-mainnet.md` §6.
