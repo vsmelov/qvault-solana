@@ -6,3 +6,4 @@ node_modules/
 *-keypair.json
 *.keypair.json
 .env
+tests/fixtures/mainnet/
