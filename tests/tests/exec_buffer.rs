@@ -17,6 +17,8 @@ use solana_signer::Signer;
 
 const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
 const DEADLINE: i64 = NOW + 3_600;
+const ACTION_PDA_VECTOR: &str = "FJ9o4k8pmSLPpqfrKT1nUcxTzbT2sqBRqpTtojcezJTL";
+const ACTION_PDA_BUMP_VECTOR: u8 = 254;
 const MAX_CU: u32 = 1_400_000;
 
 // ------------------------------------------------------------------ helpers
@@ -569,4 +571,44 @@ fn upload_transaction_counts() {
         assert_eq!(acc.data.len(), ACTION_PAYLOAD_OFFSET + len);
         assert_eq!(&acc.data[ACTION_PAYLOAD_OFFSET..], &payload[..]);
     }
+}
+
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Test vector for other implementations (the wallet's TypeScript client,
+/// docs/EXEC-FROM-BUFFER-client.md §3): payload encoding, tag-3 action hash
+/// and digest, the tag-1 digest of the same instructions (they must differ),
+/// and the action buffer PDA. The harness formulas are the ones the program
+/// accepts in every other test here.
+#[test]
+fn digest_test_vector() {
+    let state = Address::from([0x11u8; 32]);
+    let executor = Address::from([0x22u8; 32]);
+    let mut data = 2u32.to_le_bytes().to_vec(); // System Transfer
+    data.extend_from_slice(&1_000_000u64.to_le_bytes());
+    let ixs = vec![CpiInstruction {
+        program_id: [0u8; 32],
+        accounts: vec![
+            CpiAccountMeta { pubkey: [0x44; 32], is_signer: true, is_writable: true },
+            CpiAccountMeta { pubkey: [0x55; 32], is_signer: false, is_writable: true },
+        ],
+        data,
+    }];
+    let payload = payload_bytes(&ixs);
+    assert_eq!(
+        hex_of(&payload),
+        "0100000000000000000000000000000000000000000000000000000000000000000000000200000044444444444444444444444444444444444444444444444444444444444444440101555555555555555555555555555555555555555555555555555555555555555500010c0000000200000040420f0000000000"
+    );
+    assert_eq!(hex_of(&sha256(&[executor.as_ref(), &payload])), "bc8a1fdfce4328cc6be36eef1fe6138dc79f3c59859663cc4e096792b8211561");
+    assert_eq!(
+        hex_of(&execute_from_buffer_digest(&state, 5, 1_800_000_000, &executor, &payload)),
+        "a4cfc96f114339128caf03687d4bdc7865cc09e24dd5455ee476b291706d1e45"
+    );
+    assert_eq!(hex_of(&execute_digest(&state, 5, 1_800_000_000, &ixs)), "76c03618ae7e1b5cca1772eee405eecb5538a06f1f2ee9dc0a16006daaadf276");
+    let (pda, bump) = action_buffer_pda(&state, &executor);
+    println!("[vector] action buffer PDA [qvault-act, 0x11*32, 0x22*32] = {pda} (bump {bump})");
+    assert_eq!(pda.to_string(), ACTION_PDA_VECTOR);
+    assert_eq!(bump, ACTION_PDA_BUMP_VECTOR);
 }

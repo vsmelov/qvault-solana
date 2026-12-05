@@ -96,6 +96,8 @@ Accepting extra outer privileges is safe. The callee only gets the privileges li
 
 **Signing a dangerous action:** the key can authorize *any* CPI as `authority`. That includes System `Assign` or `Allocate` on `authority`, which would take it away from the System Program and lock its funds. Wallet software should refuse to sign those.
 
+**Large actions (branch `feat/exec-from-buffer`, not deployed):** `open_action_buffer`, `write_action_buffer`, `close_action_buffer` and `execute_from_buffer(deadline)` read the signed action from an action buffer PDA `["qvault-act", state, writer]` instead of the instruction data (tag 3, `action_hash = SHA-256(executor ‖ payload)`), so the final transaction can take its CPI accounts from lookup tables. Payloads up to 10,188 bytes; real Jupiter routes run. Design, limits, security analysis and the upgrade plan: [EXEC-FROM-BUFFER.md](EXEC-FROM-BUFFER.md); wallet side: [EXEC-FROM-BUFFER-client.md](EXEC-FROM-BUFFER-client.md).
+
 ## 5. Compute units (measured, real verifier)
 
 Measured on LiteSVM 0.18.3 with the `anchor build --no-idl` binary (`target/deploy/qvault.so`, 192,168 bytes) and the real `slhdsa-verify`. "verify" is the CU between the two `sol_log_compute_units` calls that bracket `verify_signature` in `auth.rs`, minus the 100 CU of the second syscall.
