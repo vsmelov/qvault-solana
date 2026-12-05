@@ -20,6 +20,10 @@
 //! `close_buffer`. The digest format is in [`digest`], the CPI account rules
 //! in [`dispatch`], the verifier binding in [`verify`].
 //!
+//! Large actions (docs/EXEC-FROM-BUFFER.md): `open_action_buffer` →
+//! `write_action_buffer` × M, plus the signature buffer as above, then
+//! `execute_from_buffer` (and `close_action_buffer`).
+//!
 //! ## Module map
 //! | module | SPEC §2 topic |
 //! |---|---|
@@ -30,6 +34,7 @@
 //! | [`verify`] | FIPS 205 `slh_verify` binding (or `mock-verify`) |
 //! | [`auth`] | execute steps 1–4 (shared with rotate) |
 //! | [`dispatch`] | execute step 5: account matching and `invoke_signed` |
+//! | [`payload`] | `execute_from_buffer`: zero-copy payload parsing and dispatch (EXEC-FROM-BUFFER) |
 //! | [`gov`] | quantum-safe, timelocked program governance (SPEC §6) |
 //! | [`instructions`] | one module per instruction |
 
@@ -45,6 +50,7 @@ pub mod dispatch;
 pub mod errors;
 pub mod gov;
 pub mod instructions;
+pub mod payload;
 pub mod state;
 pub mod verify;
 
@@ -92,6 +98,33 @@ pub mod qvault {
     /// the nonce and replaces the key (SPEC §2).
     pub fn rotate(ctx: Context<Rotate>, deadline: i64, new_algorithm: u16, new_pk: [u8; 32]) -> Result<()> {
         instructions::rotate::rotate_handler(ctx, deadline, new_algorithm, new_pk)
+    }
+
+    // --------------------------------------------------- execute from buffer
+    // docs/EXEC-FROM-BUFFER.md. The signed action is uploaded to an action
+    // buffer, so the final transaction stays small and its CPI accounts can
+    // come from address lookup tables.
+
+    /// Creates the caller's action buffer for a `payload_len`-byte payload (EXEC-FROM-BUFFER §2).
+    pub fn open_action_buffer(ctx: Context<OpenActionBuffer>, payload_len: u32) -> Result<()> {
+        instructions::action_buffer::open_action_buffer_handler(ctx, payload_len)
+    }
+
+    /// Writes `chunk` at `offset` into the caller's action buffer (EXEC-FROM-BUFFER §2).
+    pub fn write_action_buffer(ctx: Context<WriteActionBuffer>, offset: u32, chunk: Vec<u8>) -> Result<()> {
+        instructions::action_buffer::write_action_buffer_handler(ctx, offset, chunk)
+    }
+
+    /// Closes the caller's action buffer and refunds its rent (EXEC-FROM-BUFFER §2).
+    pub fn close_action_buffer(ctx: Context<CloseActionBuffer>) -> Result<()> {
+        instructions::action_buffer::close_action_buffer_handler(ctx)
+    }
+
+    /// Verifies the buffered SLH-DSA signature over the ExecuteFromBuffer
+    /// digest (tag 3), bumps the nonce and runs the CPIs stored in the action
+    /// buffer as `authority` (EXEC-FROM-BUFFER §4).
+    pub fn execute_from_buffer<'info>(ctx: Context<'info, ExecuteFromBuffer<'info>>, deadline: i64) -> Result<()> {
+        instructions::execute_from_buffer::execute_from_buffer_handler(ctx, deadline)
     }
 
     // ------------------------------------------------------------ governance

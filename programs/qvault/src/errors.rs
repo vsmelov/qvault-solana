@@ -105,4 +105,27 @@ pub enum QVaultError {
     /// `spill` equals the upgrade buffer (the loader could neither upgrade nor close it).
     #[msg("spill must differ from the upgrade buffer")]
     SpillIsBuffer,
+    // ---- execute from buffer (docs/EXEC-FROM-BUFFER.md). Appended, so every code above is unchanged.
+    /// `open_action_buffer`: `payload_len` is below 4 or above `MAX_ACTION_PAYLOAD`.
+    #[msg("action payload length out of range")]
+    ActionLengthInvalid,
+    /// The action buffer does not yet hold all `payload_len` bytes.
+    #[msg("action buffer incomplete")]
+    ActionBufferIncomplete,
+    /// `offset + chunk.len()` would exceed the declared payload length.
+    #[msg("write past the end of the action buffer")]
+    ActionBufferOverflow,
+    /// `offset > written`: writes must be contiguous.
+    #[msg("non-contiguous action buffer write")]
+    ActionBufferGap,
+    /// The action buffer has an unknown layout version or a header that does not fit the account.
+    #[msg("unsupported action buffer layout")]
+    ActionBufferVersion,
+    /// The payload is not a canonical `borsh(Vec<CpiInstruction>)` that is consumed exactly.
+    #[msg("malformed action payload")]
+    ActionPayloadMalformed,
+    /// The payload bytes changed while the action ran. Unreachable on Solana
+    /// (only qvault can write the buffer and it cannot be re-entered); kept as a post-condition.
+    #[msg("action buffer changed during execution")]
+    ActionBufferModified,
 }

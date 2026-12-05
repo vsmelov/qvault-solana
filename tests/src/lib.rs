@@ -42,6 +42,15 @@ pub const ALG_SLH_DSA_SHA2_128S: u16 = 0x0201;
 pub const SIG_LEN: usize = 7_856;
 pub const TAG_EXECUTE: u8 = 1;
 pub const TAG_ROTATE: u8 = 2;
+/// docs/EXEC-FROM-BUFFER.md §3: Execute with the payload read from an action buffer.
+pub const TAG_EXECUTE_FROM_BUFFER: u8 = 3;
+/// `ActionBuffer` header after the discriminator: version, bump, 2 reserved, payload_len u32, written u32, writer.
+pub const ACTION_HEADER: usize = 44;
+pub const ACTION_PAYLOAD_OFFSET: usize = 8 + ACTION_HEADER;
+/// 10,240 (one instruction's account growth limit) − 8 − 44.
+pub const MAX_ACTION_PAYLOAD: usize = 10_188;
+pub const ALT_PROGRAM_ID: Address = Address::from_str_const("AddressLookupTab1e1111111111111111111111111");
+pub const MEMO_PROGRAM_ID: Address = Address::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 /// Max serialized transaction size (legacy / v0 packet).
 pub const PACKET_DATA_SIZE: usize = 1232;
 /// Bytes of signature per `write_buffer` transaction. Chosen so the
@@ -89,12 +98,22 @@ pub enum QErr {
     VerifyInstructionMismatch,
     CancelAccountsMissing,
     SpillIsBuffer,
+    // execute from buffer (docs/EXEC-FROM-BUFFER.md), appended after governance
+    ActionLengthInvalid,
+    ActionBufferIncomplete,
+    ActionBufferOverflow,
+    ActionBufferGap,
+    ActionBufferVersion,
+    ActionPayloadMalformed,
+    ActionBufferModified,
 }
 
 /// Anchor framework error `ConstraintSeeds`.
 pub const ANCHOR_CONSTRAINT_SEEDS: u32 = 2006;
 /// Anchor framework error `ConstraintRaw` / custom constraint code is our own.
 pub const ANCHOR_ACCOUNT_DISCRIMINATOR_MISMATCH: u32 = 3002;
+/// Anchor framework error `AccountOwnedByWrongProgram`.
+pub const ANCHOR_ACCOUNT_OWNED_BY_WRONG_PROGRAM: u32 = 3007;
 
 // ------------------------------------------------------------------ hashing
 
@@ -118,7 +137,10 @@ pub fn account_discriminator(name: &str) -> [u8; 8] {
     h[..8].try_into().unwrap()
 }
 
+pub mod exec_buffer;
 pub mod gov;
+
+pub use exec_buffer::*;
 
 // --------------------------------------------------------------------- PDAs
 
@@ -132,6 +154,11 @@ pub fn authority_pda(state: &Address) -> (Address, u8) {
 
 pub fn buffer_pda(state: &Address, writer: &Address) -> (Address, u8) {
     Address::find_program_address(&[b"qvault-sig", state.as_ref(), writer.as_ref()], &PROGRAM_ID)
+}
+
+/// docs/EXEC-FROM-BUFFER.md §2: `["qvault-act", state, writer]`.
+pub fn action_buffer_pda(state: &Address, writer: &Address) -> (Address, u8) {
+    Address::find_program_address(&[b"qvault-act", state.as_ref(), writer.as_ref()], &PROGRAM_ID)
 }
 
 // ------------------------------------------------------- signed payload/digest
@@ -184,6 +211,16 @@ pub fn digest(state: &Address, tag: u8, nonce: u64, deadline: i64, action_hash: 
 pub fn execute_digest(state: &Address, nonce: u64, deadline: i64, ixs: &[CpiInstruction]) -> [u8; 32] {
     let encoded = borsh::to_vec(&ixs.to_vec()).unwrap();
     digest(state, TAG_EXECUTE, nonce, deadline, &sha256(&[&encoded]))
+}
+
+/// The buffered payload: `borsh(Vec<CpiInstruction>)`, the same bytes as the inline `execute` argument.
+pub fn payload_bytes(ixs: &[CpiInstruction]) -> Vec<u8> {
+    borsh::to_vec(&ixs.to_vec()).unwrap()
+}
+
+/// docs/EXEC-FROM-BUFFER.md §3: tag 3, `action_hash = SHA-256(executor ‖ payload)`.
+pub fn execute_from_buffer_digest(state: &Address, nonce: u64, deadline: i64, executor: &Address, payload: &[u8]) -> [u8; 32] {
+    digest(state, TAG_EXECUTE_FROM_BUFFER, nonce, deadline, &sha256(&[executor.as_ref(), payload]))
 }
 
 pub fn rotate_digest(state: &Address, nonce: u64, deadline: i64, new_alg: u16, new_pk: &[u8; 32]) -> [u8; 32] {

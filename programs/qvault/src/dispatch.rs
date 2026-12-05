@@ -82,12 +82,25 @@ pub fn validate_signed_accounts(
 /// Does an outer account with flags (`is_signer`, `is_writable`) grant at
 /// least the privileges of the signed `meta`?
 fn grants(meta: &CpiAccountMeta, is_signer: bool, is_writable: bool, authority: &Pubkey) -> bool {
-    let writable_ok = !meta.is_writable || is_writable;
-    let signer_ok = if meta.pubkey == *authority {
+    grants_flags(&meta.pubkey, meta.is_signer, meta.is_writable, is_signer, is_writable, authority)
+}
+
+/// [`grants`] on raw fields; shared with the buffered path (`payload.rs`),
+/// which reads the signed metas straight from the action buffer.
+pub(crate) fn grants_flags(
+    pubkey: &Pubkey,
+    meta_is_signer: bool,
+    meta_is_writable: bool,
+    is_signer: bool,
+    is_writable: bool,
+    authority: &Pubkey,
+) -> bool {
+    let writable_ok = !meta_is_writable || is_writable;
+    let signer_ok = if *pubkey == *authority {
         // The PDA signs only via invoke_signed, never in the outer transaction.
         !is_signer
     } else {
-        !meta.is_signer || is_signer
+        !meta_is_signer || is_signer
     };
     writable_ok && signer_ok
 }

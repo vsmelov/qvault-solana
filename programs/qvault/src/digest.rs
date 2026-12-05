@@ -6,6 +6,9 @@
 //!
 //! tag 1 (Execute): action_hash = SHA-256( borsh(Vec<CpiInstruction>) )
 //! tag 2 (Rotate):  action_hash = SHA-256( new_algorithm u16 LE ‖ new_pk )
+//! tag 3 (ExecuteFromBuffer, docs/EXEC-FROM-BUFFER.md §3):
+//!                  action_hash = SHA-256( executor ‖ payload ),
+//!                  payload = the action buffer bytes = borsh(Vec<CpiInstruction>)
 //! ```
 //!
 //! The digest is then the *message* M of pure SLH-DSA with an empty context
@@ -23,7 +26,7 @@ use anchor_lang::prelude::*;
 use solana_sha256_hasher::hashv;
 
 use crate::action::CpiInstruction;
-use crate::constants::{DIGEST_DOMAIN, PK_LEN, TAG_EXECUTE, TAG_ROTATE};
+use crate::constants::{DIGEST_DOMAIN, PK_LEN, TAG_EXECUTE, TAG_EXECUTE_FROM_BUFFER, TAG_ROTATE};
 
 /// Computes the signed digest for `tag` (SPEC §2, Signed message).
 pub fn signed_digest(
@@ -84,4 +87,23 @@ pub fn rotate_digest(
 ) -> [u8; 32] {
     let action_hash = rotate_action_hash(new_algorithm, new_pk);
     signed_digest(program_id, state, TAG_ROTATE, nonce, deadline, &action_hash)
+}
+
+/// `action_hash` of an ExecuteFromBuffer: `SHA-256(executor ‖ payload)`
+/// (docs/EXEC-FROM-BUFFER.md §3). `payload` is hashed exactly as stored in the
+/// action buffer; `payload::validate` makes sure it is the canonical Borsh
+/// encoding of a `Vec<CpiInstruction>` with no trailing bytes.
+pub fn execute_from_buffer_action_hash(executor: &Pubkey, payload: &[u8]) -> [u8; 32] {
+    hashv(&[executor.as_ref(), payload]).to_bytes()
+}
+
+/// Convenience: the full ExecuteFromBuffer digest (tag 3).
+pub fn execute_from_buffer_digest(
+    program_id: &Pubkey,
+    state: &Pubkey,
+    nonce: u64,
+    deadline: i64,
+    action_hash: &[u8; 32],
+) -> [u8; 32] {
+    signed_digest(program_id, state, TAG_EXECUTE_FROM_BUFFER, nonce, deadline, action_hash)
 }

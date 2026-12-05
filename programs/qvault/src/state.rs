@@ -10,7 +10,7 @@
 
 use anchor_lang::prelude::*;
 
-use crate::constants::{PK_LEN, SIG_LEN};
+use crate::constants::{MAX_PERMITTED_DATA_INCREASE, PK_LEN, SIG_LEN};
 
 /// Vault state, PDA `["qvault", sha256(initial_pk)]` (SPEC §2, Accounts).
 ///
@@ -84,3 +84,62 @@ impl SigBuffer {
 // The zero-copy layout must be exactly the documented one, with no padding.
 const _: () = assert!(core::mem::size_of::<SigBuffer>() == 32 + 2 + 1 + 1 + SIG_LEN);
 const _: () = assert!(SIG_LEN <= u16::MAX as usize);
+
+/// Action (CPI payload) upload buffer, PDA `["qvault-act", state, writer]`
+/// (docs/EXEC-FROM-BUFFER.md §2).
+///
+/// Carries `borsh(Vec<CpiInstruction>)` for `execute_from_buffer`, so that the
+/// final transaction no longer has to hold the signed action. Variable size:
+/// the account is `8 + ActionBuffer::HEADER + payload_len` bytes, and the
+/// payload follows this fixed zero-copy header directly:
+///
+/// ```text
+/// discriminator [8] ‖ version u8 ‖ bump u8 ‖ _reserved [u8; 2]
+///                   ‖ payload_len u32 LE ‖ written u32 LE ‖ writer [32] ‖ payload [payload_len]
+/// ```
+///
+/// Same write rules as [`SigBuffer`]: only `writer` writes or closes it, and
+/// writes are contiguous (`offset <= written`), so the buffer is complete
+/// exactly when `written == payload_len`. The buffer is transport only: the
+/// signature binds SHA-256 of the payload bytes.
+#[account(zero_copy)]
+#[repr(C)]
+pub struct ActionBuffer {
+    /// Layout version, `ACTION_BUFFER_VERSION` (= 1).
+    pub version: u8,
+    /// Bump of this PDA.
+    pub bump: u8,
+    /// Always 0; explicit padding so the `repr(C)` header has no implicit padding.
+    pub _reserved: [u8; 2],
+    /// Payload length fixed at `open_action_buffer`; the account holds exactly this many payload bytes.
+    pub payload_len: u32,
+    /// High-water mark of written payload bytes (`<= payload_len`).
+    pub written: u32,
+    /// The only key allowed to write or close this buffer; gets the rent back on close.
+    pub writer: Pubkey,
+}
+
+impl ActionBuffer {
+    /// Header size (without the discriminator).
+    pub const HEADER: usize = core::mem::size_of::<ActionBuffer>();
+    /// Offset of the first payload byte in the account data.
+    pub const PAYLOAD_OFFSET: usize = 8 + Self::HEADER;
+    /// Largest payload one `open_action_buffer` can allocate: 10,240 − 8 − 44 = 10,188 bytes.
+    pub const MAX_PAYLOAD: usize = MAX_PERMITTED_DATA_INCREASE - Self::PAYLOAD_OFFSET;
+
+    /// Account size for a payload of `payload_len` bytes, clamped to the
+    /// maximum (an out-of-range length is refused by the handler, which
+    /// reverts the creation).
+    pub fn space(payload_len: u32) -> usize {
+        Self::PAYLOAD_OFFSET + (payload_len as usize).min(Self::MAX_PAYLOAD)
+    }
+
+    /// Returns whether all `payload_len` bytes have been written.
+    pub fn is_complete(&self) -> bool {
+        self.written == self.payload_len
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<ActionBuffer>() == 1 + 1 + 2 + 4 + 4 + 32);
+const _: () = assert!(ActionBuffer::HEADER == 44);
+const _: () = assert!(ActionBuffer::MAX_PAYLOAD == 10_188);

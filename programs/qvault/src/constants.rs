@@ -34,6 +34,30 @@ pub const TAG_EXECUTE: u8 = 1;
 /// Digest tag of a `rotate` authorization (SPEC §2, Signed message).
 pub const TAG_ROTATE: u8 = 2;
 
+// ------------------------------------------------------- execute from buffer
+// docs/EXEC-FROM-BUFFER.md. Added after the governance release; nothing above
+// this line changed.
+
+/// Digest tag of an `execute_from_buffer` authorization (EXEC-FROM-BUFFER §3).
+/// Different from [`TAG_EXECUTE`], so a signature made for one mode never
+/// verifies in the other, even for byte-identical CPI payloads.
+pub const TAG_EXECUTE_FROM_BUFFER: u8 = 3;
+
+/// Seed prefix of the action buffer PDA: `["qvault-act", state, writer]` (EXEC-FROM-BUFFER §2).
+pub const ACTION_BUFFER_SEED: &[u8] = b"qvault-act";
+
+/// Layout version stored in `ActionBuffer::version`.
+pub const ACTION_BUFFER_VERSION: u8 = 1;
+
+/// The runtime lets one instruction grow an account by at most 10 KiB
+/// (`MAX_PERMITTED_DATA_INCREASE`). `open_action_buffer` creates the buffer
+/// with one System `CreateAccount` CPI, so the whole account (discriminator,
+/// header and payload) must fit in it.
+pub const MAX_PERMITTED_DATA_INCREASE: usize = 10_240;
+
+/// Smallest payload: `borsh(Vec<CpiInstruction>)` of an empty vector (the u32 count).
+pub const MIN_ACTION_PAYLOAD: usize = 4;
+
 /// Returns whether `algorithm` can be verified by this build. Only
 /// SLH-DSA-SHA2-128s exists in v1; `rotate` to another id is refused so a
 /// vault can never be locked under a key the program cannot check.
