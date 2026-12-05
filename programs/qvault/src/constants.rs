@@ -40,3 +40,45 @@ pub const TAG_ROTATE: u8 = 2;
 pub fn is_supported_algorithm(algorithm: u16) -> bool {
     algorithm == ALG_SLH_DSA_SHA2_128S
 }
+
+// ------------------------------------------------------------------ governance
+// SPEC-qvault-solana-v1 §6 (program governance). Everything below is new in
+// the governance release; nothing above this line changed.
+
+/// Seed of the governance state PDA: `["qvault-gov"]` (SPEC §6.1). One per program.
+pub const GOV_SEED: &[u8] = b"qvault-gov";
+
+/// Seed of the governance authority PDA: `["qvault-gov-auth"]` (SPEC §6.1).
+/// System-owned, zero data. It is the program's upgrade authority and the
+/// authority of every upgrade buffer, and it signs the BPF Upgradeable
+/// Loader CPIs through `invoke_signed`.
+pub const GOV_AUTHORITY_SEED: &[u8] = b"qvault-gov-auth";
+
+/// Domain-separation prefix of every governance digest (SPEC §6.3). Different
+/// from [`DIGEST_DOMAIN`], so a vault signature can never be read as a
+/// governance signature even if the same key were used for both.
+pub const GOV_DIGEST_DOMAIN: &[u8] = b"QVAULT-SOL-GOV-v1";
+
+/// Domain of the cluster id computed once in `gov_init` (SPEC §6.4).
+pub const GOV_CLUSTER_DOMAIN: &[u8] = b"QVAULT-SOL-GOV-CLUSTER-v1";
+
+// PROTOTYPE: 60 s. Production target: 180 days (users get an exit window to migrate).
+/// Public delay between a governance proposal and the earliest execution (seconds).
+pub const GOV_DELAY_SECS: i64 = 60;
+
+/// Layout version stored in `GovState::version`.
+pub const GOV_STATE_VERSION: u8 = 1;
+
+/// Governance action kinds (SPEC §6.3). Used both as the digest tag and, for
+/// 1..=3, as `PendingAction::kind`.
+pub const GOV_KIND_NONE: u8 = 0;
+/// `gov_propose_upgrade` / `gov_execute_upgrade`.
+pub const GOV_KIND_UPGRADE: u8 = 1;
+/// `gov_propose_rotate` / `gov_execute_rotate`.
+pub const GOV_KIND_ROTATE: u8 = 2;
+/// `gov_propose_close` / `gov_execute_close`.
+pub const GOV_KIND_CLOSE: u8 = 3;
+/// `gov_cancel` (digest tag only; never stored as pending).
+pub const GOV_KIND_CANCEL: u8 = 4;
+/// `gov_init` proof of possession (digest tag only).
+pub const GOV_KIND_INIT: u8 = 5;

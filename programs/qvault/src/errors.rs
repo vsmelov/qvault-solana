@@ -53,4 +53,42 @@ pub enum QVaultError {
     /// The state account has an unknown layout version.
     #[msg("unsupported state version")]
     UnsupportedVersion,
+
+    // ---- governance (SPEC §6). Appended after the v1 codes, so 6000..=6015 are unchanged.
+    /// `gov_init` signer is not the program's current upgrade authority.
+    #[msg("signer is not the program's upgrade authority")]
+    NotUpgradeAuthority,
+    /// The program's upgrade authority is not the governance authority PDA.
+    #[msg("the program's upgrade authority is not the governance PDA")]
+    AuthorityNotGovernance,
+    /// The ProgramData account is malformed or not owned by the upgradeable loader.
+    #[msg("bad ProgramData account")]
+    BadProgramData,
+    /// SlotHashes is empty or malformed, so no cluster id can be derived.
+    #[msg("cluster id unavailable")]
+    ClusterIdUnavailable,
+    /// A governance action is already pending (one at a time).
+    #[msg("a governance action is already pending")]
+    PendingExists,
+    /// No governance action is pending.
+    #[msg("no governance action pending")]
+    NoPending,
+    /// The pending action is of another kind than this instruction executes.
+    #[msg("pending action has another kind")]
+    WrongPendingKind,
+    /// `now < eta`.
+    #[msg("timelock has not elapsed")]
+    TimelockActive,
+    /// The upgrade buffer is not a loader Buffer account.
+    #[msg("bad upgrade buffer account")]
+    BadUpgradeBuffer,
+    /// The upgrade buffer's authority is not the governance authority PDA.
+    #[msg("upgrade buffer authority is not the governance PDA")]
+    BufferAuthorityMismatch,
+    /// SHA-256 of the upgrade buffer's program bytes differs from the signed / recorded one.
+    #[msg("upgrade buffer hash mismatch")]
+    BufferHashMismatch,
+    /// A passed account (buffer or spill/recipient) differs from the pending action.
+    #[msg("account does not match the pending action")]
+    PendingAccountMismatch,
 }

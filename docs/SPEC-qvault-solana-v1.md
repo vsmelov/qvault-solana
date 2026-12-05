@@ -97,3 +97,129 @@ Wire `slhdsa-verify` into the program, run the end-to-end flow on a local valida
 | `docs/SPEC-qvault-solana-v1.md` | coordinator |
 | `solana/crates/slhdsa-verify/**`, `docs/solana-verifier.md` | stream 4 |
 | `solana/programs/qvault/**`, `solana/Anchor.toml`, `solana/Cargo.toml` (workspace), `solana/tests/**`, `docs/solana-program.md` | stream 5. Stream 4 asks stream 5 (via the coordinator) if the workspace needs changes; until then, stream 4's crate builds standalone with its own Cargo.toml. |
+
+## 6. Program governance: quantum-safe, timelocked upgrades (added 2026-12-05)
+
+**Why.** The deployed program (`7cU6G8HMSj5RitJ3tR8E4QkusZAZc36eARReQbg21huL`) was upgradeable by an ordinary Ed25519 key. A quantum computer that recovers that key can replace the code and take every vault, so the vaults' SLH-DSA signatures would protect nothing. From this release on, the upgrade authority is a PDA of the program itself, and changing the program needs a **SLH-DSA (FIPS 205) signature by a separate governance key** plus a **public delay**.
+
+**Owner's decisions (binding):** upgrades require an SLH-DSA signature by a separate governance key; every upgrade waits a public delay (prototype 60 s, production target 180 days). Everything else below is design that implements them; each deviation from the brief is marked `DEVIATION`.
+
+### 6.1 Accounts
+
+| Account | Seeds | Owner / data | Role |
+|---|---|---|---|
+| `gov` | `["qvault-gov"]` | this program; `GovState`, 256 bytes | governance key, nonce, cluster id, the one pending action |
+| `gov_authority` | `["qvault-gov-auth"]` | **System-owned, zero data** | the program's upgrade authority; authority of every upgrade buffer; signs the loader CPIs with `invoke_signed` |
+| `sig_buffer` | `["qvault-sig", gov, writer]` | this program; `SigBuffer` | governance signature upload; `write_buffer` / `close_buffer` are reused unchanged |
+
+One governance instance per program (no seed other than the constant). The vault accounts of §2 are untouched.
+
+### 6.2 State and the pending action
+
+`GovState` (Borsh after the 8-byte Anchor discriminator; byte offsets in `programs/qvault/src/gov/state.rs`): `version u8, algorithm u16, pk [u8;32], nonce u64, cluster_id [u8;32], bump u8, auth_bump u8, pending`.
+
+`pending = { kind u8, eta i64, proposal_digest [u8;32], buffer Pubkey, buffer_sha256 [u8;32], spill Pubkey, new_algorithm u16, new_pk [u8;32] }`; `kind` 0 = none, 1 = upgrade, 2 = rotate, 3 = close. Unused fields are zero. `spill` is the rent refund of the upgrade buffer, or the recipient of a close.
+
+- **One action at a time.** Every `propose` requires `pending.kind == 0` (`PendingExists`).
+- **Public.** `GovState` is a plain account anyone can read. Wallets should read it and show `kind`, `eta`, `buffer_sha256` before any user moves funds. The program also emits Anchor events `GovProposed`, `GovExecuted`, `GovCancelled`. `scripts/gov` (`qvault_gov status`) prints the same.
+- **No expiry.** A proposal stays executable after `eta` until executed or cancelled. Rationale: an expiry would let the delay lapse silently; cancel is the remedy.
+- **Executing is permissionless** (anyone pays the fee) and consumes no nonce, because it carries no signature.
+
+### 6.3 Signed message
+
+Every signed action uses the §2 transport: the 7,856-byte signature is uploaded through `gov_open_buffer` + `write_buffer` and consumed by the action. The key signs a 32-byte digest with pure SLH-DSA, empty context (FIPS 205, Algorithm 24 (§10.3, p. 41)), verified by the same on-chain `slhdsa-verify` as the vaults.
+
+```text
+digest = SHA-256("QVAULT-SOL-GOV-v1" ‖ program_id ‖ cluster_id ‖ gov ‖ kind u8 ‖ nonce u64 LE ‖ deadline i64 LE ‖ action_hash)
+```
+
+| kind | action | `action_hash` |
+|---|---|---|
+| 1 | propose upgrade | `SHA-256(buffer ‖ buffer_sha256 ‖ spill)` |
+| 2 | propose rotate | `SHA-256(new_algorithm u16 LE ‖ new_pk)` |
+| 3 | propose close | `SHA-256(recipient)` |
+| 4 | cancel | `SHA-256(proposal_digest of the pending action)` |
+| 5 | init (proof of possession) | `SHA-256(algorithm u16 LE ‖ pk ‖ init_authority)`, with `cluster_id` = 32 zero bytes |
+
+The domain differs from the vault domain (`QVAULT-SOLANA-V1`), so a vault signature can never be read as a governance signature, even under the same key. `kind` separates actions, `nonce` stops replay (every signed action bumps it), `deadline` (inclusive, unix seconds) lets a leaked signature go stale, `action_hash` binds every parameter. Failed transactions consume nothing.
+
+### 6.4 Cross-cluster replay (mainnet and devnet share a program id)
+
+The same program id, the same `gov` PDA address and the same governance key can exist on devnet and mainnet, with equal nonces. Binding only `program_id` would therefore let a signature made on one cluster be replayed on the other.
+
+**Mechanism: `cluster_id`, stored in `GovState` at `gov_init`.** `cluster_id = SHA-256("QVAULT-SOL-GOV-CLUSTER-v1" ‖ program_id ‖ slot u64 LE ‖ slot_hash)` for the newest entry of the SlotHashes sysvar when `gov_init` runs. It is bound in every digest from kind 1 to 4. A cluster's slot hashes come from its own PoH chain, so the value differs on every cluster without anyone choosing it; signers read it from the public account.
+
+Considered and rejected:
+- *Genesis hash*: programs cannot read it.
+- *A salt supplied to `gov_init`*: the program cannot check it, and reusing the same salt on two clusters would silently reopen the hole.
+- *Cluster compiled into the binary*: the devnet and mainnet verified builds would differ, which breaks OtterSec verification of the mainnet binary against a reproducible source.
+- *Only separate keys per cluster*: a policy, not a mechanism. The runbook requires it anyway, as a second layer.
+
+The init proof of possession uses a zero `cluster_id` because the signer cannot know the newest slot hash in advance. That is harmless: it only proves that the key exists, it is bound to the program, `gov`, the key and the init authority, and it is dead once `gov` exists.
+
+### 6.5 Upgrade
+
+`gov_propose_upgrade(deadline, buffer_sha256, spill)` with accounts `gov, gov_authority, program_data, upgrade_buffer, sig_buffer`:
+1. no pending action; ProgramData's `upgrade_authority_address == gov_authority` (`AuthorityNotGovernance`: governance means nothing before the authority moved);
+2. `upgrade_buffer` is a loader Buffer owned by the upgradeable loader whose **authority is `gov_authority`**, and `SHA-256(buffer data[37..]) == buffer_sha256` (`BufferHashMismatch`). Bytes `[37..]` are exactly what the loader's `Upgrade` copies into ProgramData;
+3. the signature over `(buffer, buffer_sha256, spill)` verifies; the nonce is bumped;
+4. `pending = {kind 1, eta = now + GOV_DELAY_SECS, proposal_digest, buffer, buffer_sha256, spill}`.
+
+DEVIATION (from the brief's `gov_propose_upgrade(buffer)`): the signature also covers `buffer_sha256`, so the key approves *content*, not just an address, and a buffer rewritten between signing and proposing is rejected instead of being recorded.
+
+`gov_execute_upgrade` (permissionless, accounts `gov, gov_authority, program_data, program, upgrade_buffer, spill, rent, clock, loader`): requires `kind == 1`, `now >= eta` (`TimelockActive`), `upgrade_buffer == pending.buffer`, `spill == pending.spill` (`PendingAccountMismatch`); **re-hashes** the buffer and requires the recorded hash (`BufferHashMismatch`) and the governance authority; clears `pending`; then CPIs the loader's `Upgrade` (variant 3) with `gov_authority` signing through `invoke_signed(["qvault-gov-auth", auth_bump])`. The buffer's lamports go to `spill`.
+
+Because the governance PDA is the buffer authority, nobody can change the buffer after it has been handed over; the re-hash is defence in depth (and covers a hand-over mistake such as a buffer that was modified before the proposal).
+
+**The program upgrades itself through this CPI.** The running instruction ends on the old code; the new code is used by the next slot's transactions (the loader's one-slot visibility delay: the first transactions after the upgrade can fail with "Program is not deployed"). Verified twice: in LiteSVM (`happy_path_upgrade_new_code_takes_effect`) and on a real `solana-test-validator` 4.4.2 (`scripts/gov/rehearsal.sh`), in both cases by upgrading to the `mock-verify` build, which rejects a real signature with `BadSignature` and logs its warning.
+
+**The CPI rule of §2 still holds.** `dispatch.rs` forbids a vault `execute` from calling the qvault program, so no vault signature can reach any `gov_*` instruction. Governance instructions CPI only into the upgradeable loader.
+
+**Size.** The new code must fit in the ProgramData account (`solana program extend` first; `Upgrade` fails otherwise). See the runbook.
+
+### 6.6 `gov_init`
+
+`gov_init(deadline, algorithm, pk)` runs once. Accounts: `authority (signer, payer), gov (init), program_data, sig_buffer, slot_hashes, system_program`.
+- **Only the current upgrade authority can call it**: the ProgramData account (its address is derived from the program id, its owner checked) must name the signer as `upgrade_authority_address` (`NotUpgradeAuthority`). Nobody can front-run it and plant their own key. After the authority has moved to the PDA, nobody can call it at all, because the PDA cannot sign a top-level transaction. The runbook therefore runs `gov_init` **before** `set-upgrade-authority`.
+- **Proof of possession** (DEVIATION from the brief, which has no such step): a valid SLH-DSA signature by `pk` over the kind-5 digest. Without it, one wrong byte in `pk` would be irreversible as soon as the authority moves, and the program could never be changed again.
+- Stores `pk`, `cluster_id` (§6.4), `nonce = 1` (nonce 0 was the proof of possession), empty `pending`.
+- Only algorithm `0x0201` is accepted (as for `rotate`): governance can never be locked under a key the program cannot verify.
+
+### 6.7 Cancel and rotate
+
+`gov_cancel(deadline)`: signed over `SHA-256(pending.proposal_digest)`, so it cancels exactly the pending proposal and a cancel signature cannot be reused for another one. Valid before and after `eta`. `NoPending` if nothing is pending.
+
+`gov_propose_rotate(deadline, new_algorithm, new_pk)` + `gov_execute_rotate()`: signed by the current key; timelocked like an upgrade; `execute` installs the key (permissionless after `eta`). DEVIATION (from the brief's single `gov_rotate_key`): split into propose and execute, because an action that is signed now and takes effect later has to be stored, and the pending action is exactly that store. After the rotation the old key no longer verifies.
+
+### 6.8 Close (reclaiming the program rent), irreversible
+
+`gov_propose_close(deadline, recipient)` + `gov_execute_close()`, signed and timelocked like an upgrade. `execute` CPIs the loader's `Close` (variant 5) for ProgramData with the governance authority as signer; the ProgramData rent goes to `recipient`.
+
+> **WARNING: closing the program makes every vault's funds unreachable, forever.**
+> Once ProgramData is closed the program cannot be invoked, so no vault can ever `execute` or `rotate` again. All SOL and tokens held by every vault `authority` PDA are permanently locked, and the program id cannot be redeployed. The program cannot check that vaults are empty. **Every vault must be emptied first.** The proposal is public and delayed so that users can withdraw during the delay. Use it only for the prototype, to reclaim the ProgramData rent.
+
+### 6.9 Timelock
+
+```rust
+// PROTOTYPE: 60 s. Production target: 180 days (users get an exit window to migrate).
+pub const GOV_DELAY_SECS: i64 = 60;
+```
+
+`eta = proposal time + GOV_DELAY_SECS`, from the Clock sysvar's `unix_timestamp`. Executable when `now >= eta`. The delay is a constant of the code, so changing it is itself an upgrade and waits out the *old* delay.
+
+### 6.10 Errors
+
+Appended after the v1 codes (6000..=6015 unchanged): `NotUpgradeAuthority` 6016, `AuthorityNotGovernance`, `BadProgramData`, `ClusterIdUnavailable`, `PendingExists`, `NoPending`, `WrongPendingKind`, `TimelockActive`, `BadUpgradeBuffer`, `BufferAuthorityMismatch`, `BufferHashMismatch`, `PendingAccountMismatch` 6027. Signature, deadline and buffer errors reuse `BadSignature`, `Expired`, `BufferIncomplete`, `BufferVaultMismatch` (6002, 6001, 6003, 6007).
+
+### 6.11 Residual risks and non-goals
+
+- **Governance key loss = frozen program.** There is no recovery path; that is the price of removing the classical key. Back the key up like a wallet seed.
+- **Governance key compromise.** The attacker can propose a malicious upgrade and also cancel the owner's counter-proposal. The only defence is the public delay: users see `kind/eta/buffer_sha256` and exit. That is why the production delay is 180 days and why the prototype's 60 s is not a security delay.
+- **Clock.** `eta` uses the cluster's stake-weighted timestamp, accurate to seconds, not a hard bound.
+- **The verifier is part of the program.** An upgrade can replace `slhdsa-verify` (that is what the timelock protects), and a bug in it breaks both vaults and governance.
+- **Binary size.** Governance adds about 113 KB to the binary (192,136 → 304,928 bytes, local build); the mainnet ProgramData must be extended by about 0.8 SOL of rent.
+- **Not audited.** Same status as the rest of the program.
+
+### 6.12 Tests
+
+`tests/tests/gov.rs` (10 LiteSVM tests, real verifier, real upgradeable loader): happy path with self-upgrade, buffer modified or swapped, wrong key / replay / expired, cancel, rotate, close after a vault was emptied, `gov_init` by a non-authority and after the authority moved, old Ed25519 key rejected after the move, cross-cluster replay. The existing 22 vault tests run unchanged against the new binary. `scripts/gov/rehearsal.sh` runs the whole runbook against a real validator.

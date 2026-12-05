@@ -212,3 +212,25 @@ Results (2026-12-05, after the flag fix):
 - **No IDL yet** (see §6); clients encode instructions by hand, as `tests/src/lib.rs` does.
 - **Tested on LiteSVM only.** The flow has not yet run on `solana-test-validator` together with the Python signer (§4 of the spec, coordinator).
 - **pump.fun:** a third-party System-owned PDA acting as `user` has not been tested yet (it is out of scope here; the pump.fun CPI demo is next).
+
+## 8. Governance (quantum-safe, timelocked upgrades)
+
+Spec: `docs/SPEC-qvault-solana-v1.md` §6. Runbook: `scripts/gov/RUNBOOK-governance.md`. Client: `scripts/gov` (`qvault_gov`). Nothing in §1–§7 changed; the governance instructions are additions (`gov_init`, `gov_open_buffer`, `gov_propose_upgrade`, `gov_execute_upgrade`, `gov_cancel`, `gov_propose_rotate`, `gov_execute_rotate`, `gov_propose_close`, `gov_execute_close`).
+
+Measured on LiteSVM 0.18.3 with the local `cargo build-sbf` binary (304,928 bytes, up from 192,136) and the real verifier. SLH-DSA verify itself costs about 0.38M CU, as for vaults.
+
+| transaction | CU |
+|---|---|
+| `gov_propose_upgrade` (verify + SHA-256 of a 297 KB buffer) | about 546k |
+| `gov_execute_upgrade` (SHA-256 of the buffer + loader `Upgrade` CPI) | about 169k |
+| `gov_cancel` | about 402k |
+| `gov_propose_close` | about 415k |
+| `gov_execute_close` | about 18k |
+
+Tests need both builds, then run:
+
+```bash
+(cd programs/qvault && cargo build-sbf --sbf-out-dir ../../target/deploy)
+(cd programs/qvault && cargo build-sbf --features mock-verify --sbf-out-dir ../../target/mock) && cp target/mock/qvault.so target/deploy/qvault_mock.so
+cargo test --release --workspace -- --test-threads=1     # 4 unit + 22 vault + 10 governance tests
+```

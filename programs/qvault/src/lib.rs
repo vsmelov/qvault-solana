@@ -30,6 +30,7 @@
 //! | [`verify`] | FIPS 205 `slh_verify` binding (or `mock-verify`) |
 //! | [`auth`] | execute steps 1–4 (shared with rotate) |
 //! | [`dispatch`] | execute step 5: account matching and `invoke_signed` |
+//! | [`gov`] | quantum-safe, timelocked program governance (SPEC §6) |
 //! | [`instructions`] | one module per instruction |
 
 #![allow(unexpected_cfgs)]
@@ -42,6 +43,7 @@ pub mod constants;
 pub mod digest;
 pub mod dispatch;
 pub mod errors;
+pub mod gov;
 pub mod instructions;
 pub mod state;
 pub mod verify;
@@ -90,5 +92,66 @@ pub mod qvault {
     /// the nonce and replaces the key (SPEC §2).
     pub fn rotate(ctx: Context<Rotate>, deadline: i64, new_algorithm: u16, new_pk: [u8; 32]) -> Result<()> {
         instructions::rotate::rotate_handler(ctx, deadline, new_algorithm, new_pk)
+    }
+
+    // ------------------------------------------------------------ governance
+    // SPEC-qvault-solana-v1 §6. The program's upgrade authority is the
+    // `gov_authority` PDA; upgrades, key rotation and closing need an
+    // SLH-DSA signature by the governance key and a public delay.
+
+    /// One-time creation of the governance state. Only the current upgrade
+    /// authority may call it; needs a proof-of-possession signature (SPEC §6.6).
+    pub fn gov_init(ctx: Context<GovInit>, deadline: i64, algorithm: u16, pk: [u8; 32]) -> Result<()> {
+        instructions::gov_init::gov_init_handler(ctx, deadline, algorithm, pk)
+    }
+
+    /// Creates the caller's governance signature buffer (SPEC §6.3).
+    pub fn gov_open_buffer(ctx: Context<GovOpenBuffer>) -> Result<()> {
+        instructions::gov_init::gov_open_buffer_handler(ctx)
+    }
+
+    /// Signed: records an upgrade proposal, executable after the delay (SPEC §6.5).
+    pub fn gov_propose_upgrade(
+        ctx: Context<GovProposeUpgrade>,
+        deadline: i64,
+        buffer_sha256: [u8; 32],
+        spill: Pubkey,
+    ) -> Result<()> {
+        instructions::gov_upgrade::gov_propose_upgrade_handler(ctx, deadline, buffer_sha256, spill)
+    }
+
+    /// Permissionless after `eta`: upgrades the program from the proposed buffer (SPEC §6.5).
+    pub fn gov_execute_upgrade(ctx: Context<GovExecuteUpgrade>) -> Result<()> {
+        instructions::gov_upgrade::gov_execute_upgrade_handler(ctx)
+    }
+
+    /// Signed: cancels the pending action (SPEC §6.7).
+    pub fn gov_cancel(ctx: Context<GovCancel>, deadline: i64) -> Result<()> {
+        instructions::gov_cancel::gov_cancel_handler(ctx, deadline)
+    }
+
+    /// Signed: proposes replacing the governance key (SPEC §6.7).
+    pub fn gov_propose_rotate(
+        ctx: Context<GovProposeRotate>,
+        deadline: i64,
+        new_algorithm: u16,
+        new_pk: [u8; 32],
+    ) -> Result<()> {
+        instructions::gov_rotate::gov_propose_rotate_handler(ctx, deadline, new_algorithm, new_pk)
+    }
+
+    /// Permissionless after `eta`: installs the proposed governance key (SPEC §6.7).
+    pub fn gov_execute_rotate(ctx: Context<GovExecuteRotate>) -> Result<()> {
+        instructions::gov_rotate::gov_execute_rotate_handler(ctx)
+    }
+
+    /// Signed: proposes closing the program. Makes all vault funds unreachable (SPEC §6.8).
+    pub fn gov_propose_close(ctx: Context<GovProposeClose>, deadline: i64, recipient: Pubkey) -> Result<()> {
+        instructions::gov_close::gov_propose_close_handler(ctx, deadline, recipient)
+    }
+
+    /// Permissionless after `eta`: closes the program. IRREVERSIBLE (SPEC §6.8).
+    pub fn gov_execute_close(ctx: Context<GovExecuteClose>) -> Result<()> {
+        instructions::gov_close::gov_execute_close_handler(ctx)
     }
 }

@@ -72,6 +72,19 @@ pub enum QErr {
     SelfCpiForbidden,
     NonceOverflow,
     UnsupportedVersion,
+    // governance (SPEC §6), appended after the v1 codes
+    NotUpgradeAuthority,
+    AuthorityNotGovernance,
+    BadProgramData,
+    ClusterIdUnavailable,
+    PendingExists,
+    NoPending,
+    WrongPendingKind,
+    TimelockActive,
+    BadUpgradeBuffer,
+    BufferAuthorityMismatch,
+    BufferHashMismatch,
+    PendingAccountMismatch,
 }
 
 /// Anchor framework error `ConstraintSeeds`.
@@ -100,6 +113,8 @@ pub fn account_discriminator(name: &str) -> [u8; 8] {
     let h = sha256(&[format!("account:{name}").as_bytes()]);
     h[..8].try_into().unwrap()
 }
+
+pub mod gov;
 
 // --------------------------------------------------------------------- PDAs
 
