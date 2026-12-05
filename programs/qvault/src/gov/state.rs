@@ -13,14 +13,14 @@
 //!  51  cluster_id [u8; 32]
 //!  83  bump u8
 //!  84  auth_bump u8
-//!  85  pending.kind u8             0 none, 1 upgrade, 2 rotate, 3 close
+//!  85  pending.kind u8             0 none, 1 upgrade, 2 rotate, 3 close, 6 verify
 //!  86  pending.eta i64 LE          unix timestamp, earliest execution
 //!  94  pending.proposal_digest [u8; 32]
-//! 126  pending.buffer Pubkey       upgrade: the loader buffer
-//! 158  pending.buffer_sha256 [u8; 32]
+//! 126  pending.buffer Pubkey       upgrade: the loader buffer; verify: OTTER_VERIFY_ID
+//! 158  pending.buffer_sha256 [u8; 32]  upgrade: buffer program bytes; verify: verify program code
 //! 190  pending.spill Pubkey        upgrade: buffer-rent refund; close: recipient
 //! 222  pending.new_algorithm u16 LE  rotate only
-//! 224  pending.new_pk [u8; 32]       rotate only
+//! 224  pending.new_pk [u8; 32]       rotate: the new key; verify: SHA-256 of the instruction data
 //! 256  end
 //! ```
 

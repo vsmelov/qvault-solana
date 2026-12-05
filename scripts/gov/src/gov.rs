@@ -23,6 +23,7 @@ pub enum GovKind {
     Close = 3,
     Cancel = 4,
     Init = 5,
+    Verify = 6,
 }
 
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -207,10 +208,17 @@ pub fn ix_gov_execute_upgrade(program: &Pubkey, upgrade_buffer: &Pubkey, spill: 
     }
 }
 
-pub fn ix_gov_cancel(program: &Pubkey, sig_buffer: &Pubkey, deadline: i64) -> Instruction {
+/// `gov_cancel`. For a pending upgrade pass `Some((buffer, spill))`: the
+/// program closes the buffer and returns its rent to `spill`. `None` is
+/// encoded as the program id (Anchor optional accounts).
+pub fn ix_gov_cancel(program: &Pubkey, sig_buffer: &Pubkey, deadline: i64, upgrade: Option<(Pubkey, Pubkey)>) -> Instruction {
     let mut data = disc("gov_cancel");
     data.extend_from_slice(&deadline.to_le_bytes());
-    Instruction { program_id: *program, accounts: vec![rw(&gov_pda(program)), ro(sig_buffer)], data }
+    let (b, s, l) = match upgrade {
+        Some((b, s)) => (rw(&b), rw(&s), ro(&LOADER_ID)),
+        None => (ro(program), ro(program), ro(program)),
+    };
+    Instruction { program_id: *program, accounts: vec![rw(&gov_pda(program)), ro(sig_buffer), ro(&gov_authority_pda(program)), b, s, l], data }
 }
 
 pub fn ix_gov_propose_rotate(program: &Pubkey, sig_buffer: &Pubkey, deadline: i64, new_pk: &[u8; 32]) -> Instruction {
@@ -249,4 +257,122 @@ pub fn ix_gov_execute_close(program: &Pubkey, recipient: &Pubkey) -> Instruction
         ],
         data: disc("gov_execute_close"),
     }
+}
+
+// ------------------------------------------------------ OtterSec verify PDA
+// SPEC-qvault-solana-v1 §6.13.
+
+/// The OtterSec verify program (same id as in `solana-verify` 0.6.1).
+pub const OTTER_VERIFY_ID: Pubkey = Pubkey::from_str_const("verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC");
+pub const OTTER_IX_INITIALIZE: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
+pub const OTTER_IX_UPDATE: [u8; 8] = [219, 200, 88, 176, 158, 63, 253, 127];
+pub const OTTER_IX_CLOSE: [u8; 8] = [98, 165, 201, 177, 108, 65, 206, 96];
+
+/// The verify PDA OtterSec reads: `["otter_verify", gov_authority, program]`.
+pub fn otter_build_params_pda(program: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"otter_verify", gov_authority_pda(program).as_ref(), program.as_ref()], &OTTER_VERIFY_ID).0
+}
+
+pub fn verify_program_data_pda() -> Pubkey {
+    Pubkey::find_program_address(&[OTTER_VERIFY_ID.as_ref()], &LOADER_ID).0
+}
+
+pub fn verify_action_hash(code_sha: &[u8; 32], data_sha: &[u8; 32]) -> [u8; 32] {
+    sha256(&[OTTER_VERIFY_ID.as_ref(), code_sha, data_sha])
+}
+
+pub fn ix_gov_propose_verify(program: &Pubkey, sig_buffer: &Pubkey, deadline: i64, code_sha: &[u8; 32], data_sha: &[u8; 32]) -> Instruction {
+    let mut data = disc("gov_propose_verify");
+    data.extend_from_slice(&deadline.to_le_bytes());
+    data.extend_from_slice(code_sha);
+    data.extend_from_slice(data_sha);
+    Instruction { program_id: *program, accounts: vec![rw(&gov_pda(program)), ro(&verify_program_data_pda()), ro(sig_buffer)], data }
+}
+
+pub fn ix_gov_execute_verify(program: &Pubkey, ix_data: &[u8]) -> Instruction {
+    let mut data = disc("gov_execute_verify");
+    data.extend_from_slice(&(ix_data.len() as u32).to_le_bytes());
+    data.extend_from_slice(ix_data);
+    Instruction {
+        program_id: *program,
+        accounts: vec![
+            rw(&gov_pda(program)),
+            rw(&gov_authority_pda(program)),
+            rw(&otter_build_params_pda(program)),
+            ro(program),
+            ro(&OTTER_VERIFY_ID),
+            ro(&verify_program_data_pda()),
+            ro(&SYSTEM_PROGRAM_ID),
+        ],
+        data,
+    }
+}
+
+/// Reads the compact-u16 length used by the wire format of transactions.
+fn short_vec(b: &[u8], i: &mut usize) -> Result<usize, String> {
+    let mut len = 0usize;
+    for shift in [0, 7, 14] {
+        let x = *b.get(*i).ok_or("truncated transaction")? as usize;
+        *i += 1;
+        len |= (x & 0x7f) << shift;
+        if x & 0x80 == 0 {
+            return Ok(len);
+        }
+    }
+    Err("bad compact-u16".into())
+}
+
+/// The instruction `solana-verify export-pda-tx --encoding base58` built for
+/// `--uploader <gov_authority>`: decodes the legacy transaction, finds the one
+/// instruction to the verify program, and checks that its accounts are exactly
+/// `[verify PDA (w), gov_authority (signer), program, (System program)]`.
+/// Returns the instruction data (discriminator ‖ borsh `InputParams`).
+pub fn otter_ix_from_pda_tx(tx_b58: &str, program: &Pubkey) -> Result<Vec<u8>, String> {
+    let b = bs58::decode(tx_b58.trim()).into_vec().map_err(|e| format!("--pda-tx is not base58: {e}"))?;
+    let mut i = 0;
+    let nsig = short_vec(&b, &mut i)?;
+    i += 64 * nsig;
+    let header = b.get(i..i + 3).ok_or("truncated transaction")?;
+    if header[0] & 0x80 != 0 {
+        return Err("versioned transaction; export-pda-tx builds a legacy one".into());
+    }
+    i += 3;
+    let nkeys = short_vec(&b, &mut i)?;
+    let mut keys = Vec::with_capacity(nkeys);
+    for _ in 0..nkeys {
+        keys.push(Pubkey::new_from_array(b.get(i..i + 32).ok_or("truncated transaction")?.try_into().unwrap()));
+        i += 32;
+    }
+    i += 32; // recent blockhash
+    let nix = short_vec(&b, &mut i)?;
+    let mut found = None;
+    for _ in 0..nix {
+        let pid = *keys.get(*b.get(i).ok_or("truncated transaction")? as usize).ok_or("bad program index")?;
+        i += 1;
+        let na = short_vec(&b, &mut i)?;
+        let accs: Vec<Pubkey> = (0..na).map(|k| b.get(i + k).and_then(|x| keys.get(*x as usize)).copied().ok_or("bad account index")).collect::<Result<_, _>>()?;
+        i += na;
+        let nd = short_vec(&b, &mut i)?;
+        let data = b.get(i..i + nd).ok_or("truncated transaction")?.to_vec();
+        i += nd;
+        if pid == OTTER_VERIFY_ID {
+            if found.is_some() {
+                return Err("more than one verify instruction".into());
+            }
+            found = Some((accs, data));
+        }
+    }
+    let (accs, data) = found.ok_or("no instruction to the OtterSec verify program in --pda-tx")?;
+    let auth = gov_authority_pda(program);
+    let disc: [u8; 8] = data.get(..8).ok_or("verify instruction data too short")?.try_into().unwrap();
+    let mut want = vec![otter_build_params_pda(program), auth, *program];
+    match disc {
+        OTTER_IX_INITIALIZE | OTTER_IX_UPDATE => want.push(SYSTEM_PROGRAM_ID),
+        OTTER_IX_CLOSE => {}
+        _ => return Err("not initialize/update/close of the verify program".into()),
+    }
+    if accs != want {
+        return Err(format!("--pda-tx accounts {accs:?} are not [verify PDA, {auth} (gov authority), {program}, …]; run export-pda-tx with --uploader {auth}"));
+    }
+    Ok(data)
 }

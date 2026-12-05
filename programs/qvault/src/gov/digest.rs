@@ -15,6 +15,7 @@
 //! | 3 | propose close | `SHA-256(recipient)` |
 //! | 4 | cancel | `SHA-256(proposal_digest of the pending action)` |
 //! | 5 | init (proof of possession) | `SHA-256(algorithm u16 LE ‖ pk ‖ init_authority)`, `cluster_id` = 32 zero bytes |
+//! | 6 | propose OtterSec verify-PDA write | `SHA-256(OTTER_VERIFY_ID ‖ verify_code_sha256 ‖ SHA-256(ix data))` |
 //!
 //! What each field defends against:
 //! - `program_id`, `gov`: another program or governance instance;
@@ -81,6 +82,13 @@ pub fn cancel_action_hash(proposal_digest: &[u8; 32]) -> [u8; 32] {
     hashv(&[proposal_digest]).to_bytes()
 }
 
+/// `action_hash` of an OtterSec verify-PDA write (SPEC §6.13): the verify
+/// program id, the SHA-256 of its executable bytes (ProgramData after the
+/// 45-byte header) and the SHA-256 of the instruction data.
+pub fn verify_action_hash(verify_code_sha256: &[u8; 32], data_sha256: &[u8; 32]) -> [u8; 32] {
+    hashv(&[crate::constants::OTTER_VERIFY_ID.as_ref(), verify_code_sha256, data_sha256]).to_bytes()
+}
+
 /// `action_hash` of the init proof of possession.
 pub fn init_action_hash(algorithm: u16, pk: &[u8; PK_LEN], init_authority: &Pubkey) -> [u8; 32] {
     hashv(&[&algorithm.to_le_bytes(), pk, init_authority.as_ref()]).to_bytes()
@@ -90,5 +98,5 @@ pub fn init_action_hash(algorithm: u16, pk: &[u8; PK_LEN], init_authority: &Pubk
 /// constants of `constants.rs`.
 const _: () = {
     assert!(GOV_KIND_UPGRADE == 1 && GOV_KIND_ROTATE == 2 && GOV_KIND_CLOSE == 3);
-    assert!(GOV_KIND_CANCEL == 4 && GOV_KIND_INIT == 5);
+    assert!(GOV_KIND_CANCEL == 4 && GOV_KIND_INIT == 5 && crate::constants::GOV_KIND_VERIFY == 6);
 };

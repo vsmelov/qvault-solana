@@ -85,6 +85,10 @@ pub enum QErr {
     BufferAuthorityMismatch,
     BufferHashMismatch,
     PendingAccountMismatch,
+    VerifyCodeMismatch,
+    VerifyInstructionMismatch,
+    CancelAccountsMissing,
+    SpillIsBuffer,
 }
 
 /// Anchor framework error `ConstraintSeeds`.

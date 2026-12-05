@@ -31,6 +31,8 @@ sha2 = "0.10.9"
 hmac = "0.12"
 # RustCrypto SLH-DSA: FIPS 205 signing (Algorithm 22) and an independent re-verification.
 slh-dsa = "=0.2.0"
+# base58 of the transaction `solana-verify export-pda-tx` prints (OtterSec verify PDA, SPEC §6.13).
+bs58 = "0.5"
 
 [profile.release]
 opt-level = 3

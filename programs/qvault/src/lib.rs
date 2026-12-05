@@ -154,4 +154,21 @@ pub mod qvault {
     pub fn gov_execute_close(ctx: Context<GovExecuteClose>) -> Result<()> {
         instructions::gov_close::gov_execute_close_handler(ctx)
     }
+
+    /// Signed: proposes one OtterSec verify-PDA write by `gov_authority`,
+    /// pinned to the verify program's code hash and the instruction data (SPEC §6.13).
+    pub fn gov_propose_verify(
+        ctx: Context<GovProposeVerify>,
+        deadline: i64,
+        verify_code_sha256: [u8; 32],
+        data_sha256: [u8; 32],
+    ) -> Result<()> {
+        instructions::gov_verify::gov_propose_verify_handler(ctx, deadline, verify_code_sha256, data_sha256)
+    }
+
+    /// Permissionless after `eta`: CPIs the recorded instruction into the
+    /// OtterSec verify program with `gov_authority` as signer (SPEC §6.13).
+    pub fn gov_execute_verify(ctx: Context<GovExecuteVerify>, data: Vec<u8>) -> Result<()> {
+        instructions::gov_verify::gov_execute_verify_handler(ctx, data)
+    }
 }

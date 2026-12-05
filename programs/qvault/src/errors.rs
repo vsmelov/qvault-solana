@@ -91,4 +91,18 @@ pub enum QVaultError {
     /// A passed account (buffer or spill/recipient) differs from the pending action.
     #[msg("account does not match the pending action")]
     PendingAccountMismatch,
+    /// The OtterSec verify program's code differs from the signed / recorded hash (SPEC §6.13).
+    #[msg("OtterSec verify program code hash mismatch")]
+    VerifyCodeMismatch,
+    /// The verify instruction data differs from the signed one, or is not
+    /// `initialize` / `update` / `close` of the OtterSec verify program.
+    #[msg("verify instruction mismatch")]
+    VerifyInstructionMismatch,
+    /// Cancelling an upgrade needs the buffer, the spill and the loader, so the
+    /// buffer rent goes back instead of staying locked under the governance PDA.
+    #[msg("cancel of an upgrade needs the buffer, spill and loader accounts")]
+    CancelAccountsMissing,
+    /// `spill` equals the upgrade buffer (the loader could neither upgrade nor close it).
+    #[msg("spill must differ from the upgrade buffer")]
+    SpillIsBuffer,
 }

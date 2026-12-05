@@ -209,12 +209,15 @@ fn wrong_key_replay_and_expired_deadline_fail() {
     let sb = g.sign_upload(&key, KIND_UPGRADE, DEADLINE, &action);
     ok(g.send_cu(GovEnv::ix_propose_upgrade(&sb, &buffer, DEADLINE, &sha, &spill)));
     let cancel_sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE, &cancel_action(&g.gov().proposal_digest));
-    ok(g.send_cu(GovEnv::ix_cancel(&cancel_sb, DEADLINE)));
+    ok(g.send_cu(GovEnv::ix_cancel_upgrade(&cancel_sb, DEADLINE, &buffer, &spill)));
     assert_eq!(g.gov().pending_kind, 0);
+    // The cancel closed the buffer (rent to spill); put the same bytes back at the same address.
+    assert!(g.env.svm.get_account(&buffer).map_or(true, |a| a.lamports == 0));
+    fixed_buffer(&mut g, buffer, &gauth, &elf);
     qerr(&g.send_cu(GovEnv::ix_propose_upgrade(&sb, &buffer, DEADLINE, &sha, &spill)), QErr::BadSignature);
     // The cancel signature cannot be replayed against the next proposal either.
     ok(g.propose_upgrade(&buffer, &spill));
-    qerr(&g.send_cu(GovEnv::ix_cancel(&cancel_sb, DEADLINE)), QErr::BadSignature);
+    qerr(&g.send_cu(GovEnv::ix_cancel_upgrade(&cancel_sb, DEADLINE, &buffer, &spill)), QErr::BadSignature);
     assert_eq!(g.gov().pending_kind, KIND_UPGRADE);
 }
 
@@ -240,18 +243,61 @@ fn cancel_clears_pending_and_binds_the_proposal() {
 
     // A cancel signed over some other proposal digest is refused.
     let sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE, &cancel_action(&[9u8; 32]));
-    qerr(&g.send_cu(GovEnv::ix_cancel(&sb, DEADLINE)), QErr::BadSignature);
+    qerr(&g.send_cu(GovEnv::ix_cancel_upgrade(&sb, DEADLINE, &buffer, &spill)), QErr::BadSignature);
     // The right one works, even after eta.
     g.warp(NOW + GOV_DELAY + 5);
     let sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE + GOV_DELAY, &cancel_action(&g.gov().proposal_digest));
-    let m = ok(g.send_cu(GovEnv::ix_cancel(&sb, DEADLINE + GOV_DELAY)));
-    println!("[cu] gov_cancel: total {} CU", m.compute_units_consumed);
+    let buffer_rent = g.env.lamports(&buffer);
+    let m = ok(g.send_cu(GovEnv::ix_cancel_upgrade(&sb, DEADLINE + GOV_DELAY, &buffer, &spill)));
+    println!("[cu] gov_cancel (upgrade, buffer closed): total {} CU", m.compute_units_consumed);
     assert_eq!(g.gov().pending_kind, 0);
+    // FIX (review): the cancelled buffer's rent goes back to the recorded spill.
+    assert_eq!(g.env.lamports(&buffer), 0);
+    assert_eq!(g.env.lamports(&spill), buffer_rent);
     qerr(&g.send_cu(GovEnv::ix_execute_upgrade(&buffer, &spill)), QErr::NoPending);
 
     // And a new proposal is possible, with a fresh eta.
-    ok(g.propose_upgrade(&buffer, &spill));
+    let buffer2 = g.new_upgrade_buffer(&gauth, &fake_elf(0xD5));
+    ok(g.propose_upgrade(&buffer2, &spill));
     assert_eq!(g.gov().eta, NOW + GOV_DELAY + 5 + GOV_DELAY);
+}
+
+/// FIX (review): cancelling an upgrade must name the recorded buffer and
+/// spill, so the rent can only go where the signed proposal said; a proposal
+/// whose spill is the buffer itself (never executable, never reclaimable) is refused.
+#[test]
+fn cancel_upgrade_needs_the_recorded_accounts_and_spill_is_not_the_buffer() {
+    let mut g = GovEnv::new(1);
+    g.setup();
+    let gauth = gov_authority_pda();
+    let key = PqKey::from_label("gov-key-A");
+    let buffer = g.new_upgrade_buffer(&gauth, &fake_elf(0xE1));
+
+    // spill == buffer is refused before the signature is checked.
+    qerr(&g.propose_upgrade(&buffer, &buffer), QErr::SpillIsBuffer);
+
+    let spill = Keypair::new().pubkey();
+    ok(g.propose_upgrade(&buffer, &spill));
+    let action = cancel_action(&g.gov().proposal_digest);
+    // Without the reclaim accounts.
+    let sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE, &action);
+    qerr(&g.send_cu(GovEnv::ix_cancel(&sb, DEADLINE)), QErr::CancelAccountsMissing);
+    // With another rent recipient, or another buffer.
+    let thief = Keypair::new().pubkey();
+    qerr(&g.send_cu(GovEnv::ix_cancel_upgrade(&sb, DEADLINE, &buffer, &thief)), QErr::PendingAccountMismatch);
+    let other = g.new_upgrade_buffer(&gauth, &fake_elf(0xE2));
+    qerr(&g.send_cu(GovEnv::ix_cancel_upgrade(&sb, DEADLINE, &other, &spill)), QErr::PendingAccountMismatch);
+    // The same signature with the recorded accounts works.
+    ok(g.send_cu(GovEnv::ix_cancel_upgrade(&sb, DEADLINE, &buffer, &spill)));
+    assert_eq!(g.env.lamports(&thief), 0);
+    assert!(g.env.lamports(&spill) > 0);
+
+    // Cancelling a rotation needs none of them.
+    let sb = g.sign_upload(&key, KIND_ROTATE, DEADLINE, &rotate_action(ALG_SLH_DSA_SHA2_128S, &[7u8; 32]));
+    ok(g.send_cu(GovEnv::ix_propose_rotate(&sb, DEADLINE, ALG_SLH_DSA_SHA2_128S, &[7u8; 32])));
+    let sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE, &cancel_action(&g.gov().proposal_digest));
+    ok(g.send_cu(GovEnv::ix_cancel(&sb, DEADLINE)));
+    assert_eq!(g.gov().pending_kind, 0);
 }
 
 // ---------------------------------------------------------------------- rotate
@@ -424,4 +470,115 @@ fn signature_does_not_replay_on_another_cluster() {
     // On its own cluster the same signature is fine.
     let sb_a = a.upload(&sig);
     ok(a.send_cu(GovEnv::ix_propose_upgrade(&sb_a, &addr, DEADLINE, &sha, &spill)));
+}
+
+// ------------------------------------------------------- OtterSec verify PDA
+
+/// SHA-256 of `solana program dump verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC`
+/// from mainnet on 2026-12-05 (269,648 bytes, last deployed in slot 294017967).
+const OTTER_MAINNET_SHA256: &str = "b501789b71bb383556f7c1cc7a01e51ae9bb4111bf14e4dec9f09b18e506307a";
+const REPO: &str = "https://github.com/vsmelov/qvault-solana";
+const ARGS: [&str; 4] = [
+    "--library-name",
+    "qvault",
+    "-b",
+    "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd",
+];
+
+/// The mainnet OtterSec verify program, dumped into `target/deploy/otter_verify.so`
+/// (or `$OTTER_VERIFY_SO`). Not committed: it is OtterSec's binary.
+fn otter_so() -> Option<Vec<u8>> {
+    let p = std::env::var("OTTER_VERIFY_SO").map(std::path::PathBuf::from).unwrap_or_else(|_| deploy_dir().join("otter_verify.so"));
+    std::fs::read(p).ok()
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn propose_verify(g: &mut GovEnv, code: &[u8; 32], data: &[u8]) -> TxResult {
+    let key = PqKey::from_label("gov-key-A");
+    let data_sha = sha256(&[data]);
+    let sb = g.sign_upload(&key, KIND_VERIFY, DEADLINE + 10 * GOV_DELAY, &verify_action(code, &data_sha));
+    g.send_cu(GovEnv::ix_propose_verify(&sb, DEADLINE + 10 * GOV_DELAY, code, &data_sha))
+}
+
+fn cancel_pending(g: &mut GovEnv) {
+    let key = PqKey::from_label("gov-key-A");
+    let sb = g.sign_upload(&key, KIND_CANCEL, DEADLINE + 10 * GOV_DELAY, &cancel_action(&g.gov().proposal_digest));
+    ok(g.send_cu(GovEnv::ix_cancel(&sb, DEADLINE + 10 * GOV_DELAY)));
+}
+
+/// SPEC §6.13: with the upgrade authority at the governance PDA, a PQ-signed,
+/// timelocked action writes the OtterSec verify PDA through the REAL mainnet
+/// `otter-verify` program: initialize, update, close. Refused: wrong code hash
+/// at propose, other data at execute, an unknown instruction, and a verify
+/// program whose code changed between propose and execute.
+#[test]
+fn ottersec_verify_pda_is_written_only_by_a_governed_action() {
+    let Some(otter) = otter_so() else {
+        println!("SKIPPED: no target/deploy/otter_verify.so (solana program dump -um verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC target/deploy/otter_verify.so)");
+        return;
+    };
+    assert_eq!(hexs(&sha256(&[&otter])), OTTER_MAINNET_SHA256, "not the mainnet otter-verify dump");
+    let code = sha256(&[&otter]);
+    let mut g = GovEnv::new(1);
+    let otter_upgrade_authority = Keypair::new().pubkey();
+    install_upgradeable(&mut g.env.svm, &OTTER_VERIFY_ID, &otter_upgrade_authority, &otter);
+    g.setup();
+    // gov_authority pays the PDA rent (the runbook funds it with 0.01 SOL).
+    g.env.svm.airdrop(&gov_authority_pda(), 10_000_000).unwrap();
+    let pda = otter_build_params_pda();
+
+    // --- initialize
+    let commit1 = "1111111111111111111111111111111111111111";
+    let init = otter_ix_data(OTTER_IX_INITIALIZE, REPO, commit1, &ARGS, 12_345);
+    qerr(&propose_verify(&mut g, &[1u8; 32], &init), QErr::VerifyCodeMismatch);
+    let m = ok(propose_verify(&mut g, &code, &init));
+    println!("[cu] gov_propose_verify (hash 269,648 B + SLH-DSA): total {} CU", m.compute_units_consumed);
+    let st = g.gov();
+    assert_eq!((st.pending_kind, st.eta), (KIND_VERIFY, NOW + GOV_DELAY));
+    qerr(&g.send_cu(GovEnv::ix_execute_verify(&init)), QErr::TimelockActive);
+    g.warp(NOW + GOV_DELAY);
+    let mut other = init.clone();
+    *other.last_mut().unwrap() ^= 1; // another deployed_slot
+    qerr(&g.send_cu(GovEnv::ix_execute_verify(&other)), QErr::VerifyInstructionMismatch);
+    let m = ok(g.send_cu(GovEnv::ix_execute_verify(&init)));
+    println!("[cu] gov_execute_verify (initialize): total {} CU", m.compute_units_consumed);
+    let acc = g.env.svm.get_account(&pda).expect("verify PDA");
+    assert_eq!(acc.owner, OTTER_VERIFY_ID);
+    assert_eq!(&acc.data[8..40], PROGRAM_ID.as_ref(), "BuildParams.address");
+    assert_eq!(&acc.data[40..72], gov_authority_pda().as_ref(), "BuildParams.signer");
+    assert!(acc.data.windows(40).any(|w| w == commit1.as_bytes()));
+    assert_eq!(g.gov().pending_kind, 0);
+    qerr(&g.send_cu(GovEnv::ix_execute_verify(&init)), QErr::NoPending);
+
+    // --- update, but OtterSec's program changes between propose and execute: refused
+    let commit2 = "2222222222222222222222222222222222222222";
+    let update = otter_ix_data(OTTER_IX_UPDATE, REPO, commit2, &ARGS, 23_456);
+    ok(propose_verify(&mut g, &code, &update));
+    g.warp(NOW + 3 * GOV_DELAY);
+    install_upgradeable(&mut g.env.svm, &OTTER_VERIFY_ID, &otter_upgrade_authority, &g.elf.clone());
+    qerr(&g.send_cu(GovEnv::ix_execute_verify(&update)), QErr::VerifyCodeMismatch);
+    install_upgradeable(&mut g.env.svm, &OTTER_VERIFY_ID, &otter_upgrade_authority, &otter);
+    g.warp(NOW + 3 * GOV_DELAY + 1);
+    ok(g.send_cu(GovEnv::ix_execute_verify(&update)));
+    let acc = g.env.svm.get_account(&pda).unwrap();
+    assert!(acc.data.windows(40).any(|w| w == commit2.as_bytes()));
+
+    // --- an instruction other than initialize/update/close is refused even when signed
+    let foreign = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
+    ok(propose_verify(&mut g, &code, &foreign));
+    g.warp(NOW + 5 * GOV_DELAY);
+    qerr(&g.send_cu(GovEnv::ix_execute_verify(&foreign)), QErr::VerifyInstructionMismatch);
+    cancel_pending(&mut g);
+
+    // --- close: the PDA rent returns to gov_authority
+    let before = g.env.lamports(&gov_authority_pda());
+    let close = OTTER_IX_CLOSE.to_vec();
+    ok(propose_verify(&mut g, &code, &close));
+    g.warp(NOW + 7 * GOV_DELAY);
+    ok(g.send_cu(GovEnv::ix_execute_verify(&close)));
+    assert!(g.env.svm.get_account(&pda).map_or(true, |a| a.lamports == 0));
+    assert!(g.env.lamports(&gov_authority_pda()) > before);
 }

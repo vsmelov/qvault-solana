@@ -70,7 +70,7 @@ pub const GOV_DELAY_SECS: i64 = 60;
 pub const GOV_STATE_VERSION: u8 = 1;
 
 /// Governance action kinds (SPEC §6.3). Used both as the digest tag and, for
-/// 1..=3, as `PendingAction::kind`.
+/// 1..=3 and 6, as `PendingAction::kind`.
 pub const GOV_KIND_NONE: u8 = 0;
 /// `gov_propose_upgrade` / `gov_execute_upgrade`.
 pub const GOV_KIND_UPGRADE: u8 = 1;
@@ -82,3 +82,23 @@ pub const GOV_KIND_CLOSE: u8 = 3;
 pub const GOV_KIND_CANCEL: u8 = 4;
 /// `gov_init` proof of possession (digest tag only).
 pub const GOV_KIND_INIT: u8 = 5;
+/// `gov_propose_verify` / `gov_execute_verify`: one OtterSec verify-PDA write
+/// signed by `gov_authority` (SPEC §6.13).
+pub const GOV_KIND_VERIFY: u8 = 6;
+
+// ----------------------------------------------------- OtterSec verify badge
+// SPEC-qvault-solana-v1 §6.13. The only foreign program `gov_authority` ever
+// signs for. Pinned: program id, instruction discriminators, account list.
+
+/// The OtterSec verify program (`otter-verify`). Same id as
+/// `OTTER_VERIFY_PROGRAM_ID` in `solana-verify` 0.6.1 (`src/solana_program.rs`).
+pub const OTTER_VERIFY_ID: anchor_lang::prelude::Pubkey = anchor_lang::prelude::Pubkey::from_str_const("verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC");
+
+/// Seed of the verify PDA: `["otter_verify", authority, program]` under [`OTTER_VERIFY_ID`].
+pub const OTTER_VERIFY_SEED: &[u8] = b"otter_verify";
+
+/// Anchor discriminators of `otter_verify::{initialize, update, close}`
+/// (`sha256("global:<name>")[..8]`, as hard-coded in `solana-verify`).
+pub const OTTER_IX_INITIALIZE: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
+pub const OTTER_IX_UPDATE: [u8; 8] = [219, 200, 88, 176, 158, 63, 253, 127];
+pub const OTTER_IX_CLOSE: [u8; 8] = [98, 165, 201, 177, 108, 65, 206, 96];

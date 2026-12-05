@@ -50,6 +50,60 @@ pub fn gov_authority_pda() -> Address {
 pub fn programdata_pda() -> Address {
     Address::find_program_address(&[PROGRAM_ID.as_ref()], &LOADER_ID).0
 }
+/// The OtterSec verify program (SPEC §6.13).
+pub const OTTER_VERIFY_ID: Address = Address::from_str_const("verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC");
+pub const KIND_VERIFY: u8 = 6;
+/// `otter_verify` instruction discriminators, as hard-coded in `solana-verify` 0.6.1.
+pub const OTTER_IX_INITIALIZE: [u8; 8] = [175, 175, 109, 31, 13, 152, 155, 237];
+pub const OTTER_IX_UPDATE: [u8; 8] = [219, 200, 88, 176, 158, 63, 253, 127];
+pub const OTTER_IX_CLOSE: [u8; 8] = [98, 165, 201, 177, 108, 65, 206, 96];
+
+pub fn programdata_of(program: &Address) -> Address {
+    Address::find_program_address(&[program.as_ref()], &LOADER_ID).0
+}
+/// The verify PDA OtterSec reads for (upgrade authority = gov_authority, this program).
+pub fn otter_build_params_pda() -> Address {
+    Address::find_program_address(&[b"otter_verify", gov_authority_pda().as_ref(), PROGRAM_ID.as_ref()], &OTTER_VERIFY_ID).0
+}
+/// `action_hash` of a verify-PDA write.
+pub fn verify_action(code_sha: &[u8; 32], data_sha: &[u8; 32]) -> [u8; 32] {
+    sha256(&[OTTER_VERIFY_ID.as_ref(), code_sha, data_sha])
+}
+/// Borsh `InputParams { version, git_url, commit, args, deployed_slot }` after `disc`,
+/// byte for byte what `solana-verify export-pda-tx` puts in the instruction.
+pub fn otter_ix_data(disc: [u8; 8], git_url: &str, commit: &str, args: &[&str], deployed_slot: u64) -> Vec<u8> {
+    fn s(out: &mut Vec<u8>, v: &str) {
+        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+    }
+    let mut d = disc.to_vec();
+    s(&mut d, "0.6.1");
+    s(&mut d, git_url);
+    s(&mut d, commit);
+    d.extend_from_slice(&(args.len() as u32).to_le_bytes());
+    for a in args {
+        s(&mut d, a);
+    }
+    d.extend_from_slice(&deployed_slot.to_le_bytes());
+    d
+}
+
+/// Installs an upgradeable program (Program + ProgramData accounts) from `elf`.
+pub fn install_upgradeable(svm: &mut LiteSVM, program: &Address, authority: &Address, elf: &[u8]) {
+    let pda = programdata_of(program);
+    let mut pd = 3u32.to_le_bytes().to_vec();
+    pd.extend_from_slice(&1u64.to_le_bytes());
+    pd.push(1);
+    pd.extend_from_slice(authority.as_ref());
+    pd.extend_from_slice(elf);
+    let lamports = svm.minimum_balance_for_rent_exemption(pd.len());
+    svm.set_account(pda, Account { lamports, data: pd, owner: LOADER_ID, executable: false, rent_epoch: 0 }).unwrap();
+    let mut prog = 2u32.to_le_bytes().to_vec();
+    prog.extend_from_slice(pda.as_ref());
+    let lamports = svm.minimum_balance_for_rent_exemption(prog.len());
+    svm.set_account(*program, Account { lamports, data: prog, owner: LOADER_ID, executable: true, rent_epoch: 0 }).unwrap();
+}
+
 pub fn gov_buffer_pda(writer: &Address) -> Address {
     Address::find_program_address(&[b"qvault-sig", gov_pda().as_ref(), writer.as_ref()], &PROGRAM_ID).0
 }
@@ -315,11 +369,63 @@ impl GovEnv {
         }
     }
 
+    /// `gov_cancel` without the upgrade-reclaim accounts (Anchor `None` = the program id).
     pub fn ix_cancel(sig_buffer: &Address, deadline: i64) -> Instruction {
         Instruction {
             program_id: PROGRAM_ID,
-            accounts: vec![AccountMeta::new(gov_pda(), false), AccountMeta::new_readonly(*sig_buffer, false)],
+            accounts: vec![
+                AccountMeta::new(gov_pda(), false),
+                AccountMeta::new_readonly(*sig_buffer, false),
+                AccountMeta::new_readonly(gov_authority_pda(), false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+            ],
             data: Self::data("gov_cancel", &[&deadline.to_le_bytes()]),
+        }
+    }
+
+    /// `gov_cancel` of a pending upgrade: closes `upgrade_buffer` into `spill`.
+    pub fn ix_cancel_upgrade(sig_buffer: &Address, deadline: i64, upgrade_buffer: &Address, spill: &Address) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(gov_pda(), false),
+                AccountMeta::new_readonly(*sig_buffer, false),
+                AccountMeta::new_readonly(gov_authority_pda(), false),
+                AccountMeta::new(*upgrade_buffer, false),
+                AccountMeta::new(*spill, false),
+                AccountMeta::new_readonly(LOADER_ID, false),
+            ],
+            data: Self::data("gov_cancel", &[&deadline.to_le_bytes()]),
+        }
+    }
+
+    pub fn ix_propose_verify(sig_buffer: &Address, deadline: i64, code_sha: &[u8; 32], data_sha: &[u8; 32]) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(gov_pda(), false),
+                AccountMeta::new_readonly(programdata_of(&OTTER_VERIFY_ID), false),
+                AccountMeta::new_readonly(*sig_buffer, false),
+            ],
+            data: Self::data("gov_propose_verify", &[&deadline.to_le_bytes(), code_sha, data_sha]),
+        }
+    }
+
+    pub fn ix_execute_verify(data: &[u8]) -> Instruction {
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(gov_pda(), false),
+                AccountMeta::new(gov_authority_pda(), false),
+                AccountMeta::new(otter_build_params_pda(), false),
+                AccountMeta::new_readonly(PROGRAM_ID, false),
+                AccountMeta::new_readonly(OTTER_VERIFY_ID, false),
+                AccountMeta::new_readonly(programdata_of(&OTTER_VERIFY_ID), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            ],
+            data: Self::data("gov_execute_verify", &[&(data.len() as u32).to_le_bytes(), data]),
         }
     }
 

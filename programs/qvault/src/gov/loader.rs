@@ -10,7 +10,8 @@
 //! Buffer      : u32 tag = 1 ‖ u8 option(authority) ‖ [u8; 32] authority ‖ program bytes…
 //! ProgramData : u32 tag = 3 ‖ u64 slot ‖ u8 option(authority) ‖ [u8; 32] authority ‖ program bytes…
 //! ```
-//! Loader instructions (bincode enum, u32 LE variant index): `Upgrade` = 3, `Close` = 5.
+//! Loader instructions (bincode enum, u32 LE variant index): `Upgrade` = 3, `Close` = 5
+//! (ProgramData with the Program, or a Buffer).
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::Instruction;
@@ -57,6 +58,39 @@ pub fn buffer_hash(info: &AccountInfo, expected_authority: &Pubkey) -> Result<[u
     require!(d[4] == 1, QVaultError::BufferAuthorityMismatch);
     require!(d[5..37] == expected_authority.to_bytes(), QVaultError::BufferAuthorityMismatch);
     Ok(hashv(&[&d[BUFFER_HEADER_LEN..]]).to_bytes())
+}
+
+/// SHA-256 of everything after the 45-byte header of a ProgramData account,
+/// i.e. of the file `solana program dump` writes. Used to pin the code of the
+/// OtterSec verify program (SPEC §6.13).
+pub fn programdata_code_hash(info: &AccountInfo) -> Result<[u8; 32]> {
+    require_keys_eq!(*info.owner, LOADER_ID, QVaultError::BadProgramData);
+    let d = info.try_borrow_data()?;
+    require!(d.len() > PROGRAM_DATA_HEADER_LEN, QVaultError::BadProgramData);
+    require!(d[0..4] == 3u32.to_le_bytes(), QVaultError::BadProgramData);
+    Ok(hashv(&[&d[PROGRAM_DATA_HEADER_LEN..]]).to_bytes())
+}
+
+/// CPI `Close` of a loader Buffer owned by the governance authority; its
+/// lamports go to `recipient`. Loader accounts: Buffer (w), Recipient (w), Authority (signer).
+pub fn cpi_close_buffer<'info>(
+    buffer: &AccountInfo<'info>,
+    recipient: &AccountInfo<'info>,
+    authority: &AccountInfo<'info>,
+    loader: &AccountInfo<'info>,
+    authority_seeds: &[&[u8]],
+) -> Result<()> {
+    let ix = Instruction {
+        program_id: LOADER_ID,
+        accounts: vec![
+            AccountMeta::new(*buffer.key, false),
+            AccountMeta::new(*recipient.key, false),
+            AccountMeta::new_readonly(*authority.key, true),
+        ],
+        data: 5u32.to_le_bytes().to_vec(),
+    };
+    invoke_signed(&ix, &[buffer.clone(), recipient.clone(), authority.clone(), loader.clone()], &[authority_seeds])?;
+    Ok(())
 }
 
 /// CPI `Upgrade` of `program` from `buffer`, signed by the governance authority.

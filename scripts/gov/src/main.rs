@@ -11,6 +11,8 @@
 //! qvault_gov execute-rotate  --payer FEE_PAYER.json
 //! qvault_gov propose-close   --payer FEE_PAYER.json --gov-key KEY.json --recipient ADDR   (IRREVERSIBLE, empty every vault first)
 //! qvault_gov execute-close   --payer FEE_PAYER.json
+//! qvault_gov propose-verify  --payer FEE_PAYER.json --gov-key KEY.json --pda-tx <base58 from `solana-verify export-pda-tx --uploader <gov authority PDA>`>
+//! qvault_gov execute-verify  --payer FEE_PAYER.json --pda-tx <the same base58>
 //! common options: [--rpc URL (default https://api.devnet.solana.com)] [--program-id ID] [--cu-price MICROLAMPORTS]
 //! ```
 //!
@@ -83,10 +85,11 @@ fn real_main() -> Result<(), String> {
             println!("gov pk (32 B)        : 0x{}", hex(&key.pk));
             println!("gov state PDA        : {}", gov_pda(&program));
             println!("gov authority PDA    : {}  (the program's upgrade authority after step 3)", gov_authority_pda(&program));
+            println!("OtterSec verify PDA  : {}  (written by gov_execute_verify)", otter_build_params_pda(&program));
             Ok(())
         }
         "status" => status(&rpc(&o), &program),
-        "init" | "propose-upgrade" | "execute-upgrade" | "cancel" | "propose-rotate" | "execute-rotate" | "propose-close" | "execute-close" => {
+        "init" | "propose-upgrade" | "execute-upgrade" | "cancel" | "propose-rotate" | "execute-rotate" | "propose-close" | "execute-close" | "propose-verify" | "execute-verify" => {
             let mut c = Ctx {
                 rpc: rpc(&o),
                 payer: read_keypair_file(opt(&o, "payer")?).map_err(|e| format!("read --payer: {e}"))?,
@@ -106,10 +109,12 @@ fn real_main() -> Result<(), String> {
                 "execute-rotate" => execute_simple(&mut c, "execute-rotate", GovKind::Rotate),
                 "propose-close" => propose_close(&mut c, &key()?, &pubkey_opt(&o, "recipient")?),
                 "execute-close" => execute_close(&mut c),
+                "propose-verify" => propose_verify(&mut c, &key()?, opt(&o, "pda-tx")?),
+                "execute-verify" => execute_verify(&mut c, opt(&o, "pda-tx")?),
                 _ => unreachable!(),
             }
         }
-        _ => Err("usage: qvault_gov pubkey|status|init|propose-upgrade|execute-upgrade|cancel|propose-rotate|execute-rotate|propose-close|execute-close … (see the source header)".into()),
+        _ => Err("usage: qvault_gov pubkey|status|init|propose-upgrade|execute-upgrade|cancel|propose-rotate|execute-rotate|propose-close|execute-close|propose-verify|execute-verify … (see the source header)".into()),
     }
 }
 
@@ -204,7 +209,7 @@ fn status(rpc: &RpcClient, program: &Pubkey) -> Result<(), String> {
                 k => {
                     let slot = rpc.get_slot().map_err(|e| e.to_string())?;
                     let now = rpc.get_block_time(slot).map_err(|e| e.to_string())?;
-                    let name = match k { 1 => "UPGRADE", 2 => "ROTATE KEY", 3 => "CLOSE PROGRAM", _ => "?" };
+                    let name = match k { 1 => "UPGRADE", 2 => "ROTATE KEY", 3 => "CLOSE PROGRAM", 6 => "OTTERSEC VERIFY-PDA WRITE", _ => "?" };
                     println!("pending action       : {name}");
                     println!("  eta (unix)         : {}  ({} s from now)", g.eta, g.eta - now);
                     println!("  proposal digest    : 0x{}", hex(&g.proposal_digest));
@@ -215,6 +220,10 @@ fn status(rpc: &RpcClient, program: &Pubkey) -> Result<(), String> {
                             println!("  rent refund to     : {}", Pubkey::new_from_array(g.spill));
                         }
                         2 => println!("  new key            : 0x{}", hex(&g.new_pk)),
+                        6 => {
+                            println!("  verify program code: {}  (sha256 of `solana program dump`)", hex(&g.buffer_sha256));
+                            println!("  ix data sha256     : {}", hex(&g.new_pk));
+                        }
                         _ => println!("  recipient          : {}", Pubkey::new_from_array(g.spill)),
                     }
                 }
@@ -262,7 +271,9 @@ fn cancel(c: &mut Ctx, key: &VaultKey) -> Result<(), String> {
     let (_, deadline, sb) = c.signed_action(key, GovKind::Cancel, &|st| {
         if st.pending_kind == 0 { Err("nothing is pending".into()) } else { Ok(sha256(&[&st.proposal_digest])) }
     })?;
-    c.send("gov_cancel", 1_400_000, &[ix_gov_cancel(&c.program, &sb, deadline)])?;
+    let st = c.gov_state()?;
+    let upgrade = (st.pending_kind == GovKind::Upgrade as u8).then(|| (Pubkey::new_from_array(st.buffer), Pubkey::new_from_array(st.spill)));
+    c.send("gov_cancel", 1_400_000, &[ix_gov_cancel(&c.program, &sb, deadline, upgrade)])?;
     c.close_sig_buffer(&sb)?;
     status(&c.rpc, &c.program)
 }
@@ -313,5 +324,38 @@ fn execute_close(c: &mut Ctx) -> Result<(), String> {
 fn execute_simple(c: &mut Ctx, name: &str, kind: GovKind) -> Result<(), String> {
     pending_of(c, kind)?;
     c.send(name, 100_000, &[ix_gov_execute_rotate(&c.program)])?;
+    status(&c.rpc, &c.program)
+}
+
+/// SPEC §6.13. `pda_tx` is the base58 transaction `solana-verify export-pda-tx
+/// --uploader <gov authority PDA>` printed; only its verify instruction's data
+/// is used. Pins the verify program's current code hash.
+fn propose_verify(c: &mut Ctx, key: &VaultKey, pda_tx: &str) -> Result<(), String> {
+    let data = otter_ix_from_pda_tx(pda_tx, &c.program)?;
+    let pd = c.rpc.get_account(&verify_program_data_pda()).map_err(|e| format!("verify ProgramData: {e}"))?;
+    if pd.data.len() <= 45 {
+        return Err("verify ProgramData too short".into());
+    }
+    let code = sha256(&[&pd.data[45..]]);
+    let data_sha = sha256(&[&data]);
+    let auth = gov_authority_pda(&c.program);
+    let bal = c.rpc.get_balance(&auth).unwrap_or(0);
+    println!("verify program code sha256 : {}  (= sha256 of `solana program dump {OTTER_VERIFY_ID}`)", hex(&code));
+    println!("verify ix data sha256      : {}  ({} bytes)", hex(&data_sha), data.len());
+    println!("verify PDA                 : {}", otter_build_params_pda(&c.program));
+    println!("gov authority balance      : {bal} lamports (pays the PDA rent at execute; fund it with ~0.01 SOL)");
+    let (_, deadline, sb) = c.signed_action(key, GovKind::Verify, &|_| Ok(verify_action_hash(&code, &data_sha)))?;
+    c.send("gov_propose_verify", 1_400_000, &[ix_gov_propose_verify(&c.program, &sb, deadline, &code, &data_sha)])?;
+    c.close_sig_buffer(&sb)?;
+    status(&c.rpc, &c.program)
+}
+
+fn execute_verify(c: &mut Ctx, pda_tx: &str) -> Result<(), String> {
+    let st = pending_of(c, GovKind::Verify)?;
+    let data = otter_ix_from_pda_tx(pda_tx, &c.program)?;
+    if sha256(&[&data]) != st.new_pk {
+        return Err("--pda-tx data is not the proposed one (sha256 differs from the pending record)".into());
+    }
+    c.send("gov_execute_verify", 400_000, &[ix_gov_execute_verify(&c.program, &data)])?;
     status(&c.rpc, &c.program)
 }

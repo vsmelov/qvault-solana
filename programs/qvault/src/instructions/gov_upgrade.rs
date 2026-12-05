@@ -59,6 +59,9 @@ pub fn gov_propose_upgrade_handler(
     require!(actual == buffer_sha256, QVaultError::BufferHashMismatch);
 
     let buffer = ctx.accounts.upgrade_buffer.key();
+    // The loader can neither upgrade from nor close a buffer into itself; such
+    // a proposal could never execute and its buffer could never be reclaimed.
+    require_keys_neq!(spill, buffer, QVaultError::SpillIsBuffer);
     let action = upgrade_action_hash(&buffer, &buffer_sha256, &spill);
     let gov_key = ctx.accounts.gov.key();
     let digest = verify_signed(&mut ctx.accounts.gov, &gov_key, &ctx.accounts.sig_buffer, GOV_KIND_UPGRADE, deadline, &action)?;
